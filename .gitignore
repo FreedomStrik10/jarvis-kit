@@ -25,3 +25,8 @@ __pycache__/
 # Estado volatil del Jarvis de voz: memoria de la charla y modo repliegue.
 # Cada equipo lo crea en su primera interaccion.
 voz/estado-voz.json
+voz/*.log
+
+# Vigilias (tareas programadas de Windows): rutas de ESTA maquina + logs.
+jarvis.vigilias.json
+jarvis-vigilias/

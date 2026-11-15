@@ -32,6 +32,13 @@ Mide el ruido de la habitacion y te muestra en pantalla, en directo, la
 puntuacion del despertador mientras dices "Jarvis" (10 s). Si no llega al
 umbral, baja `umbral_despertar` en `config-voz.json` (prueba 0.35).
 
+### Si despierta pero dice "no se ha oido nada" (fix 2026-11-15)
+
+- `ganancia_micro` (config-voz.json): amplifica la entrada antes de todo
+  (whisper necesita niveles normales; este array capta muy bajo). Prueba 8-14.
+- `umbral_voz_mult` / `umbral_voz_min`: cuánto por encima del ruido de fondo
+  hay que hablar para empezar a grabar (2,5 x base, minimo 500).
+
 ### Autochequeo (no usa microfono ni manda a Telegram)
 
     powershell -NoProfile -ExecutionPolicy Bypass -File voz\iniciar-jarvis.ps1 -SelfTest

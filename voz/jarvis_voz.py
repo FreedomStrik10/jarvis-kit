@@ -227,7 +227,10 @@ def preguntar_al_cerebro(mensaje: str) -> str:
     if not CLI:
         return "No encuentro el CLI de OpenCode, asi que no puedo pensar."
     prefijo = PREFIJO_REPLIEGUE if EST.get("repliegue") else PREFIJO_NORMAL
-    cmd = [CLI, "run", "--agent", "jarvis", "--format", "json", "--auto"]
+    # Modelo fijado al gratis (2026-11-15): sin --model el CLI resuelve el
+    # default gemini-4-hydrogen = "saldo insuficiente" en esta cuenta.
+    cmd = [CLI, "run", "--agent", "jarvis", "--model", "opencode/mimo-v2.6-flash-free",
+           "--format", "json", "--auto"]
     if EST.get("sesion"):
         cmd += ["-s", str(EST["sesion"])]
     cmd.append(prefijo + mensaje)
@@ -283,14 +286,37 @@ class Oidos:
     def __init__(self):
         self.cola: "queue.Queue[np.ndarray]" = queue.Queue()
         self.activo = True
-        self._stream = sd.InputStream(
-            samplerate=SR, channels=1, dtype="int16", blocksize=BLOQUE,
-            callback=self._cb,
-        )
+        # Dispositivo de entrada: el default de Windows ([1]/[9]) entrega
+        # silencio digital, y el [21] murio sin entregar nunca un bloque
+        # (probado con centinela: sd.rec devolvia buffers BASURA de np.empty).
+        # El que si capta la habitacion (senal identica a [19], r=0.988) es el
+        # [20] 'Conjunto de microfonos 3' a 16 kHz nativos. Se ajusta en
+        # config-voz.json; si no existe el indice, se usa el default.
+        dev = CFG.get("dispositivo_entrada")
+        # Ganancia digital: el array capta muy bajo (voz ~150 RMS de pico en
+        # pruebas). Se aplica en _cb con clip, asi que amplifica tambien el
+        # piso — el SNR no mejora, pero whisper/wakeword/VAD operan en niveles
+        # normales. Ajusta en config-voz.json ("ganancia_micro").
+        self.ganancia = float(CFG.get("ganancia_micro", 1.0))
+        kwargs = dict(samplerate=SR, channels=1, dtype="int16",
+                      blocksize=BLOQUE, callback=self._cb)
+        if isinstance(dev, int):
+            try:
+                n = sd.query_devices()
+                if 0 <= dev < len(n) and n[dev]["max_input_channels"] > 0:
+                    kwargs["device"] = dev
+                    log(f"micro: usando el dispositivo [{dev}] {n[dev]['name']}")
+                else:
+                    log(f"micro: el dispositivo [{dev}] no existe; uso el default")
+            except Exception as e:
+                log(f"micro: no puedo fijar [{dev}] ({e}); uso el default")
+        self._stream = sd.InputStream(**kwargs)
 
     def _cb(self, datos, frames, tiempo, estado):
         if self.activo:
-            self.cola.put(datos[:, 0].copy())
+            # ganancia digital + clip: siempre int16 al final
+            x = datos[:, 0].astype(np.float32) * self.ganancia
+            self.cola.put(np.clip(x, -32768, 32767).astype(np.int16))
 
     def __enter__(self):
         self._stream.start()
@@ -319,19 +345,31 @@ class Oidos:
         except Exception:
             pass
 
-def ruido_de_fondo(oidos: Oidos, ms: int = 400) -> float:
-    muestras = []
-    fin = time.time() + ms / 1000
+def ruido_de_fondo(oidos: Oidos, ms: int = 2000) -> float:
+    """Percentil 25 del RMS por bloque, ignorando el arranque (fix 2026-11-15).
+
+    Historial: media de 400 ms -> un ruido puntual (739) inflaba base y el
+    umbral base*4 = 2956 quedaba por encima de CUALQUIER voz (pico 696):
+    grabar_frase devolvia None siempre = 'no se ha oido nada'.
+    v2: mediana 1500 ms -> en el arranque capturo ruido/tu voz (base=1812,
+    umbral 4529) y la voz tipica (800-2300 con ganancia 10) no pasaba.
+    v3: descarta los primeros 300 ms (transitorio del stream) y usa p25:
+    el piso de la habitacion es 12-37 RMS crudo, asi que p25 lo captura
+    aunque medio segundo de la ventana tenga voz.
+    """
+    rms: list[float] = []
+    t0 = time.time()
+    fin = t0 + ms / 1000
     while time.time() < fin:
         b = oidos.escuchar_bloque(0.2)
-        if b is not None:
-            muestras.append(b)
-    if not muestras:
+        if b is not None and (time.time() - t0) > 0.3:
+            rms.append(float(np.sqrt(np.mean(b.astype(np.float32) ** 2))))
+    if not rms:
+        log(f"ALERTA: el micro no entrego ni un bloque util en {ms} ms (stream muerto o dispositivo mal)")
         return 400.0
-    x = np.concatenate(muestras).astype(np.float32)
-    return float(np.sqrt(np.mean(x ** 2)))
+    return float(np.percentile(rms, 25))
 
-def grabar_frase(oids: Oidos, umbral: float, silencio_s: float = 0.7,
+def grabar_frase(oidos: Oidos, umbral: float, silencio_s: float = 0.7,
                  max_s: float = 20.0, min_s: float = 0.4) -> np.ndarray | None:
     """Graba hasta que el usuario se calla `silencio_s` seg. Devuelve None si no hablo."""
     pcm: list[np.ndarray] = []
@@ -339,7 +377,7 @@ def grabar_frase(oids: Oidos, umbral: float, silencio_s: float = 0.7,
     habla_seg = 0.0
     t0 = time.time()
     while time.time() - t0 < max_s:
-        b = oids.escuchar_bloque(0.3)
+        b = oidos.escuchar_bloque(0.3)
         if b is None:
             continue
         pcm.append(b)
@@ -408,6 +446,10 @@ class Despertador:
             return
         umbral = float(CFG.get("umbral_despertar", 0.5))
         consecutivos = 0
+        # Telemetria: sin ver scores no puedo saber si el umbral es alto o si
+        # la frase ni llega. Logueo todo lo >= 0.10 y un resumen cada 15 s.
+        mejor_ventana = 0.0
+        t_resumen = time.time()
         while True:
             b = oidos.escuchar_bloque(1.0)
             if b is None:
@@ -419,6 +461,14 @@ class Despertador:
                 self.modo = "boton"
                 continue
             mejor = max(scores.values()) if scores else 0.0
+            if mejor > mejor_ventana:
+                mejor_ventana = mejor
+            if mejor >= 0.10:
+                log(f"wakeword score={mejor:.2f} (umbral={umbral:.2f})")
+            if time.time() - t_resumen >= 15:
+                log(f"escuchando... mejor score ultimos 15s={mejor_ventana:.2f}")
+                mejor_ventana = 0.0
+                t_resumen = time.time()
             if mejor >= umbral:
                 consecutivos += 1
                 if consecutivos >= 2:      # 2 bloques = 160 ms: corta falsos de un frame
@@ -486,16 +536,20 @@ def bucle() -> int:
     despertador = Despertador()
     with Oidos() as oidos:
         log("midiendo el ruido de la habitacion...")
-        base = ruido_de_fondo(oids)
-        umbral_voz = max(base * 4.0, 500.0)
+        base = ruido_de_fondo(oidos)
+        # Fix 2026-11-15: x4 era inalcanzable con este array (voz pico 696);
+        # ahora configurable en config-voz.json (umbral_voz_mult/min) y la
+        # base es mediana robusta. La ganancia_micro ya amplifica para whisper.
+        mult = float(CFG.get("umbral_voz_mult", 2.5))
+        umbral_voz = max(base * mult, float(CFG.get("umbral_voz_min", 500.0)))
         log(f"ruido de fondo RMS={base:.0f}; umbral de voz={umbral_voz:.0f}")
         log("OK. Di 'Jarvis' cuando quieras. Ctrl+C para salir.")
         while True:
-            despertador.escuchar(oids)
+            despertador.escuchar(oidos)
             log("despertado!")
             tono("despierto", TONO_DESPERTO)
             oidos.vaciar()
-            audio = grabar_frase(oids, umbral_voz)
+            audio = grabar_frase(oidos, umbral_voz)
             if audio is None:
                 log("no se ha oido nada; vuelvo a escuchar")
                 continue
@@ -578,7 +632,7 @@ def prueba_despertar() -> int:
         log("sin wakeword no hay prueba de despertar; usa el modo boton")
         return 1
     with Oidos() as oidos:
-        base = ruido_de_fondo(oids)
+        base = ruido_de_fondo(oidos)
         log(f"ruido de fondo RMS={base:.0f}. Di 'JARVIS' ahora (10 s)...")
         umbral = float(CFG.get("umbral_despertar", 0.5))
         t0 = time.time()

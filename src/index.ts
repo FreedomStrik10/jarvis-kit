@@ -1,7 +1,11 @@
 import { Plugin } from "@opencode/plugin"
-import { existsSync, readFileSync, statSync } from "node:fs"
+import { execFile } from "node:child_process"
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { promisify } from "node:util"
+
+const runCmd = promisify(execFile)
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -106,6 +110,258 @@ const LEVEL_BADGE: Record<string, string> = {
   critico: "🚨",
 }
 
+// ── Vigilias: tareas programadas de Windows ────────────────────────────────
+// Un shell de fondo de OpenCode muere con cada reinicio del servidor y con
+// la suspensión del PC (pasó el 15-11-2026: vigilante del lunes + voz
+// caídos). Estas vigilias viven en el Programador de Tareas de Windows:
+// sobreviven a reinicios, y si la hora se pierde en suspensión se ejecutan
+// al reanudar (StartWhenAvailable).
+
+/** Qué tipo de vigilia es. */
+type VigiliaTipo = "agente" | "script"
+/** Estado según marcadores del log (no según el Programador, que está localizado). */
+type VigiliaEstado = "programada" | "en_curso" | "ejecutada" | "fallida" | "cancelada"
+
+interface Vigilia {
+  id: string
+  etiqueta: string
+  tipo: VigiliaTipo
+  /** Hora local planificada (ISO sin zona). */
+  cuando: string
+  estado: VigiliaEstado
+  /** Nombre de la tarea en el Programador de Tareas (sin espacios). */
+  tarea: string
+  creada: string
+  /** Lanzador .ps1 (ruta absoluta). El log es el mismo con .log. */
+  ps1: string
+  /** tipo=script: .ps1 del usuario a ejecutar (debe terminar con exit 0 / exit 1). */
+  script?: string
+  /** tipo=agente: instrucción (el texto completo vive en <id>.txt). */
+  instruccion?: string
+  modelo?: string
+}
+
+/** Sesión fija que continúan los despertos de agente (memoria entre vigilias). */
+const SESION_VIGILANTE = "ses_vigilante_jarvis"
+/** Modelo de los despertos: gratis, para no gastar créditos. */
+const MODELO_POR_DEFECTO = "opencode/mimo-v2.6-flash-free"
+/** Reintentos si la cuota gratis está agotada: 12 x 15 min = 3 h de margen. */
+const VIG_INTENTOS = 12
+const VIG_ESPERA_S = 900
+
+const pad2 = (n: number) => String(n).padStart(2, "0")
+
+/** Fecha → ISO local sin zona (2026-11-16T13:16:00), como la espera schtasks. */
+const localIso = (d: Date) =>
+  `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+
+/** Acepta ISO local (2026-11-16T13:16) o un retraso (+30m, +2h). */
+function parseCuando(raw: string): { when?: Date; error?: string } {
+  const rel = raw.trim().match(/^\+(\d+)\s*([mh])$/i)
+  if (rel) {
+    const ms = rel[2].toLowerCase() === "h" ? 3_600_000 : 60_000
+    return { when: new Date(Date.now() + Number(rel[1]) * ms) }
+  }
+  const t = Date.parse(raw.trim())
+  if (!Number.isNaN(t)) return { when: new Date(t) }
+  return {
+    error:
+      `No entiendo el momento "${raw}". Usa fecha ISO local (2026-11-16T13:16) ` +
+      `o un retraso (+30m, +2h).`,
+  }
+}
+
+/** Cita para PowerShell (comillas simples; ' internas → ''). */
+const psQuote = (s: string) => `'${s.replace(/'/g, "''")}'`
+
+/** Emoji de estado para los listados. */
+const estadoEmoji = (estado: VigiliaEstado): string =>
+  estado === "ejecutada"
+    ? "✅"
+    : estado === "fallida"
+      ? "❌"
+      : estado === "en_curso"
+        ? "▶️"
+        : estado === "cancelada"
+          ? "🗑️"
+          : "🕐"
+
+const xmlEscape = (s: string) =>
+  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
+
+/** Localiza el CLI headless (mismo criterio que voz/jarvis_voz.py). */
+function descubrirCliOpencode(): string | undefined {
+  const base = resolve(process.env.LOCALAPPDATA ?? "", "Programs")
+  const candidatos = [
+    resolve(base, "ai.opencode.desktop", "resources", "opencode-cli.exe"),
+    resolve(base, "ai.opencode.desktop", "resources", "app.asar.unpacked", "opencode-cli.exe"),
+  ]
+  return candidatos.find((candidato) => existsSync(candidato))
+}
+
+/** XML de tarea: dispara a la hora, y si el PC dormía la ejecuta al reanudar. */
+function taskXml(o: { desc: string; start: Date; ps1: string; workdir: string }): string {
+  return [
+    '<?xml version="1.0" encoding="UTF-16"?>',
+    '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
+    "  <RegistrationInfo>",
+    `    <Description>${xmlEscape(o.desc)}</Description>`,
+    "  </RegistrationInfo>",
+    "  <Triggers>",
+    "    <TimeTrigger>",
+    `      <StartBoundary>${localIso(o.start)}</StartBoundary>`,
+    "      <Enabled>true</Enabled>",
+    "    </TimeTrigger>",
+    "  </Triggers>",
+    "  <Principals>",
+    '    <Principal id="Author">',
+    "      <LogonType>InteractiveToken</LogonType>",
+    "      <RunLevel>LeastPrivilege</RunLevel>",
+    "    </Principal>",
+    "  </Principals>",
+    "  <Settings>",
+    "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+    "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+    "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+    "    <AllowHardTerminate>true</AllowHardTerminate>",
+    "    <StartWhenAvailable>true</StartWhenAvailable>",
+    "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>",
+    "    <IdleSettings>",
+    "      <StopOnIdleEnd>false</StopOnIdleEnd>",
+    "      <RestartOnIdle>false</RestartOnIdle>",
+    "    </IdleSettings>",
+    "    <AllowStartOnDemand>true</AllowStartOnDemand>",
+    "    <Enabled>true</Enabled>",
+    "    <Hidden>false</Hidden>",
+    "    <RunOnlyIfIdle>false</RunOnlyIfIdle>",
+    "    <WakeToRun>false</WakeToRun>",
+    "    <ExecutionTimeLimit>PT72H</ExecutionTimeLimit>",
+    "    <Priority>7</Priority>",
+    "    <RestartOnFailure><Interval>PT10M</Interval><Count>3</Count></RestartOnFailure>",
+    "  </Settings>",
+    '  <Actions Context="Author">',
+    "    <Exec>",
+    "      <Command>powershell.exe</Command>",
+    `      <Arguments>${xmlEscape(
+      `-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "${o.ps1}"`,
+    )}</Arguments>`,
+    `      <WorkingDirectory>${xmlEscape(o.workdir)}</WorkingDirectory>`,
+    "    </Exec>",
+    "  </Actions>",
+    "</Task>",
+    "",
+  ].join("\r\n")
+}
+
+/** Función PS común: avisa por Telegram leyendo el .env del repo (sin imprimir secretos). */
+function telegramHelper(envFile: string): string {
+  return [
+    "function Send-Telegram($text) {",
+    `  $envFile = ${psQuote(envFile)}`,
+    "  if (-not (Test-Path -LiteralPath $envFile)) { return }",
+    "  $tok = $null; $chat = $null",
+    "  foreach ($line in [System.IO.File]::ReadAllLines($envFile)) {",
+    "    if ($line -match '^\\s*TELEGRAM_BOT_TOKEN\\s*=\\s*(.*)$') { $tok = $Matches[1].Trim().Trim([char]34).Trim([char]39) }",
+    "    if ($line -match '^\\s*TELEGRAM_CHAT_ID\\s*=\\s*(.*)$') { $chat = $Matches[1].Trim().Trim([char]34).Trim([char]39) }",
+    "  }",
+    "  if (-not $tok -or -not $chat) { return }",
+    "  $payload = @{ chat_id = $chat; text = $text } | ConvertTo-Json",
+    "  try {",
+    '    Invoke-RestMethod -Uri ("https://api.telegram.org/bot" + $tok + "/sendMessage") -Method Post -ContentType "application/json" -Body ([System.Text.Encoding]::UTF8.GetBytes($payload)) | Out-Null',
+    "  } catch { }",
+    "}",
+  ].join("\r\n")
+}
+
+/** Lanzador tipo agente: reintenta `opencode run` si la cuota gratis está agotada. */
+function ps1Agente(o: {
+  id: string
+  etiqueta: string
+  cli: string
+  modelo: string
+  workdir: string
+  log: string
+  txt: string
+  envFile: string
+}): string {
+  return [
+    "# Jarvis vigilia (agente) - generado por jarvis.programar. No editar a mano.",
+    '$ErrorActionPreference = "Continue"',
+    `$log = ${psQuote(o.log)}`,
+    "function Log($m) {",
+    '  $line = "[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $m',
+    "  [System.IO.File]::AppendAllText($log, $line + [char]10, (New-Object System.Text.UTF8Encoding($false)))",
+    "}",
+    telegramHelper(o.envFile),
+    `Set-Location -LiteralPath ${psQuote(o.workdir)}`,
+    `Log "=== vigilia ${o.id} iniciada (agente) ==="`,
+    "$ok = $false",
+    `for ($i = 1; $i -le ${VIG_INTENTOS}; $i++) {`,
+    `  Log ("intento " + $i + "/" + ${VIG_INTENTOS})`,
+    '  $out = ""',
+    "  $code = -1",
+    "  try {",
+    `    $out = (& ${psQuote(o.cli)} run --session ${SESION_VIGILANTE} --agent jarvis --model ${psQuote(o.modelo)} --auto --file ${psQuote(o.txt)} "Ejecuta la instruccion adjunta y avisa del resultado a Telegram con jarvis_alerta." 2>&1 | Out-String)`,
+    "    $code = 0",
+    "    if ($LASTEXITCODE) { $code = $LASTEXITCODE }",
+    "  } catch {",
+    "    $out = $_.Exception.Message",
+    "    $code = -1",
+    "  }",
+    '  Log ("exit=" + $code + " :: " + $out.Trim())',
+    "  if ($code -eq 0) { $ok = $true; break }",
+    `  if ($i -lt ${VIG_INTENTOS}) { Start-Sleep -Seconds ${VIG_ESPERA_S} }`,
+    "}",
+    "if ($ok) {",
+    `  Log "=== VIGILIA OK ==="`,
+    "} else {",
+    `  Log "=== VIGILIA FALLIDA ==="`,
+    `  Send-Telegram "Jarvis: la vigilia ${o.id} (${o.etiqueta}) ha fallado tras ${VIG_INTENTOS} intentos (probable limite de cuota). Revisa jarvis-vigilias/${o.id}.log"`,
+    "}",
+    "",
+  ].join("\r\n")
+}
+
+/** Lanzador tipo script: corre un .ps1 del usuario SIN modelo (puro determinista). */
+function ps1Script(o: {
+  id: string
+  etiqueta: string
+  script: string
+  log: string
+  envFile: string
+}): string {
+  return [
+    "# Jarvis vigilia (script) - generado por jarvis.programar. No editar a mano.",
+    '# El script debe terminar con "exit 0" (ok) o "exit 1" (fallo).',
+    '$ErrorActionPreference = "Continue"',
+    `$log = ${psQuote(o.log)}`,
+    "function Log($m) {",
+    '  $line = "[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $m',
+    "  [System.IO.File]::AppendAllText($log, $line + [char]10, (New-Object System.Text.UTF8Encoding($false)))",
+    "}",
+    telegramHelper(o.envFile),
+    `Log "=== vigilia ${o.id} iniciada (script) ==="`,
+    '  $out = ""',
+    "  $code = -1",
+    "  try {",
+    `    $out = (& ${psQuote(o.script)} 2>&1 | Out-String)`,
+    "    $code = 0",
+    "    if ($LASTEXITCODE) { $code = $LASTEXITCODE }",
+    "  } catch {",
+    "    $out = $_.Exception.Message",
+    "    $code = -1",
+    "  }",
+    'Log ("exit=" + $code + " :: " + $out.Trim())',
+    "if ($code -eq 0) {",
+    `  Log "=== SCRIPT OK ==="`,
+    "} else {",
+    `  Log "=== SCRIPT FALLIDO ==="`,
+    `  Send-Telegram "Jarvis: la vigilia script ${o.id} (${o.etiqueta}) ha terminado con errores (exit " + $code + "). Revisa jarvis-vigilias/${o.id}.log"`,
+    "}",
+    "",
+  ].join("\r\n")
+}
+
 export default Plugin.define({
   id: "jarvis",
   async setup(ctx) {
@@ -189,6 +445,50 @@ export default Plugin.define({
         `locationDir: ${locationDir}`,
         `HERE (plugin): ${HERE}`,
       ].join("\n")
+    }
+
+    // ── Registro de vigilias ────────────────────────────────────────────────
+    const vigDir = (): string => {
+      const dir = resolve(locationDir, "jarvis-vigilias")
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+      return dir
+    }
+
+    const vigFile = () => resolve(locationDir, "jarvis.vigilias.json")
+
+    const leerVigilias = (): Vigilia[] => {
+      const raw = parseJsonFile(vigFile())
+      return Array.isArray(raw) ? (raw as Vigilia[]) : []
+    }
+
+    const guardarVigilias = (lista: Vigilia[]): void => {
+      writeFileSync(vigFile(), JSON.stringify(lista, null, 2), "utf8")
+    }
+
+    /** Estado real a partir de los marcadores del log (fuente de verdad). */
+    const estadoSegunLog = (v: Vigilia): { estado: VigiliaEstado; tail: string } => {
+      const cancelada = v.estado === "cancelada"
+      const log = v.ps1.replace(/\.ps1$/i, ".log")
+      if (!existsSync(log)) return { estado: cancelada ? "cancelada" : "programada", tail: "" }
+      const texto = readFileSync(log, "utf8")
+      const tail = texto.slice(-1500)
+      if (texto.includes("VIGILIA OK") || texto.includes("SCRIPT OK")) return { estado: "ejecutada", tail }
+      if (texto.includes("VIGILIA FALLIDA") || texto.includes("SCRIPT FALLIDO"))
+        return { estado: "fallida", tail }
+      if (texto.includes("iniciada")) return { estado: "en_curso", tail }
+      return { estado: cancelada ? "cancelada" : "programada", tail }
+    }
+
+    /** Estado en el Programador de Tareas (cadena localizada; solo informativa). */
+    const estadoWindows = async (tarea: string): Promise<string> => {
+      try {
+        const { stdout } = await runCmd("schtasks.exe", ["/query", "/tn", tarea, "/fo", "csv", "/nh"], {
+          windowsHide: true,
+        })
+        return stdout.trim().split(/\r?\n/)[0] ?? ""
+      } catch {
+        return "no encontrada"
+      }
     }
 
     // ── Herramientas ────────────────────────────────────────────────────────
@@ -442,6 +742,277 @@ export default Plugin.define({
           } catch (error) {
             return { content: `No se pudo enviar la alerta: ${(error as Error).message}` }
           }
+        },
+      })
+
+      editor.add({
+        name: "programar",
+        description:
+          "Programa una VIGILIA en el Programador de Tareas de Windows: despierta al Jarvis a una hora concreta " +
+          "aunque el servidor de OpenCode se reinicie o el PC duerma (si la hora se pierde en suspensión, se " +
+          "ejecuta al reanudar). Tipos: 'agente' (ejecuta una instrucción con el agente jarvis vía opencode run, " +
+          "reintentando hasta 12 veces/3 h si la cuota gratis está agotada) o 'script' (ejecuta un .ps1 tuyo, sin " +
+          "modelo, para pasos deterministas; debe terminar con exit 0/1). Úsala cuando el usuario pida 'despierta " +
+          "a las X', 'programa que mañana hagas X', 'avísame en 30 min de X'. Todo queda registrado en " +
+          "jarvis.vigilias.json.",
+        input: {
+          type: "object",
+          properties: {
+            cuando: {
+              type: "string",
+              description: "ISO local (2026-11-16T13:16) o retraso (+30m, +2h).",
+            },
+            tipo: {
+              type: "string",
+              enum: ["agente", "script"],
+              description: "Por defecto 'agente'.",
+            },
+            instruccion: {
+              type: "string",
+              description: "Tipo agente: qué debe hacer el agente al despertar (una tarea concreta y autocontenida).",
+            },
+            script: {
+              type: "string",
+              description: "Tipo script: ruta del .ps1 a ejecutar (absoluta o relativa a la raíz del proyecto).",
+            },
+            etiqueta: {
+              type: "string",
+              description: "Nombre corto para el listado (p. ej. 'lunes sombra').",
+            },
+          },
+          required: ["cuando"],
+          additionalProperties: false,
+        },
+        options: { namespace: "jarvis" },
+        execute: async (input, context) => {
+          const { cuando, tipo = "agente", instruccion, script, etiqueta } = input as {
+            cuando: string
+            tipo?: VigiliaTipo
+            instruccion?: string
+            script?: string
+            etiqueta?: string
+          }
+
+          const { when, error } = parseCuando(cuando)
+          if (error || !when) return { content: error ?? "Fecha no válida." }
+          if (when.getTime() < Date.now() - 60_000) {
+            return { content: `Esa hora ya pasó (${localIso(when)}). Dime otra.` }
+          }
+          if (tipo === "agente" && !instruccion?.trim()) {
+            return { content: "Falta `instruccion`: qué debe hacer el agente al despertar." }
+          }
+          if (tipo === "script" && !script?.trim()) {
+            return { content: "Falta `script`: ruta del .ps1 a ejecutar (con exit 0 / exit 1 al final)." }
+          }
+
+          const cli = tipo === "agente" ? descubrirCliOpencode() : undefined
+          if (tipo === "agente" && !cli) {
+            return {
+              content:
+                "No encuentro opencode-cli.exe (ai.opencode.desktop). Sin él no puedo despertar al agente: " +
+                "usa tipo 'script' o reinstala OpenCode.",
+            }
+          }
+
+          let scriptAbs: string | undefined
+          if (tipo === "script") {
+            scriptAbs = resolve(locationDir, script!)
+            if (!existsSync(scriptAbs)) return { content: `No existe el script: ${scriptAbs}` }
+          }
+
+          const dir = vigDir()
+          const id = `vig-${localIso(when).replace(/[:T]/g, "-")}-${Math.random().toString(16).slice(2, 6)}`
+          const tarea = `JarvisVigilia_${id}`
+          const ps1 = resolve(dir, `${id}.ps1`)
+          const log = resolve(dir, `${id}.log`)
+          const xmlPath = resolve(dir, `${id}.xml`)
+          const txt = resolve(dir, `${id}.txt`)
+          const nombre = etiqueta?.trim() || id
+          const envFile =
+            [resolve(locationDir, ".env"), resolve(HERE, "..", ".env")].find((f) => existsSync(f)) ??
+            resolve(locationDir, ".env")
+
+          await context.progress({ status: `Preparando vigilia ${id}` })
+
+          if (tipo === "agente") {
+            writeFileSync(
+              txt,
+              [
+                `Vigilia programada (id: ${id}; etiqueta: ${nombre}; hora local: ${localIso(when)}).`,
+                "",
+                "Eres el agente jarvis despertado por el Programador de Tareas de Windows. Ejecuta esta instruccion:",
+                "",
+                instruccion!.trim(),
+                "",
+                "Al terminar, avisa del resultado con la herramienta jarvis_alerta (nivel info; aviso si algo fallo).",
+                "No inventes datos: todo lo que afirmes debe salir de los archivos o de lo que hayas comprobado.",
+                "",
+              ].join("\r\n"),
+              "utf8",
+            )
+            writeFileSync(
+              ps1,
+              ps1Agente({ id, etiqueta: nombre, cli: cli!, modelo: MODELO_POR_DEFECTO, workdir: locationDir, log, txt, envFile }),
+              "utf8",
+            )
+          } else {
+            writeFileSync(
+              ps1,
+              ps1Script({ id, etiqueta: nombre, script: scriptAbs!, log, envFile }),
+              "utf8",
+            )
+          }
+
+          writeFileSync(
+            xmlPath,
+            "\uFEFF" + taskXml({ desc: `Jarvis: ${nombre}`, start: when, ps1, workdir: locationDir }),
+            "utf16le",
+          )
+
+          await context.progress({ status: "Creando la tarea en el Programador de Tareas" })
+          try {
+            await runCmd("schtasks.exe", ["/create", "/tn", tarea, "/xml", xmlPath, "/f"], {
+              windowsHide: true,
+            })
+          } catch (err) {
+            const detalle = (err as { stderr?: string; message?: string }).stderr || (err as Error).message
+            return { content: `schtasks ha fallado al crear la tarea:\n\n${detalle}` }
+          }
+
+          const vigilia: Vigilia = {
+            id,
+            etiqueta: nombre,
+            tipo,
+            cuando: localIso(when),
+            estado: "programada",
+            tarea,
+            creada: new Date().toISOString(),
+            ps1,
+            ...(tipo === "script" ? { script: scriptAbs } : { instruccion: instruccion!.trim(), modelo: MODELO_POR_DEFECTO }),
+          }
+          const lista = leerVigilias()
+          lista.push(vigilia)
+          guardarVigilias(lista)
+
+          const rel = Math.round((when.getTime() - Date.now()) / 60000)
+          return {
+            content: [
+              `✅ **Vigilia programada** — \`${id}\``,
+              "",
+              `- **Etiqueta:** ${nombre}`,
+              `- **Cuándo:** ${localIso(when)} (local, en ${rel} min)`,
+              `- **Tipo:** ${tipo === "agente" ? `agente — reintentos hasta ${VIG_INTENTOS}× (${Math.round((VIG_INTENTOS * VIG_ESPERA_S) / 60)} min) si la cuota gratis está agotada` : "script — sin modelo, determinista"}`,
+              `- **Tarea:** \`${tarea}\` (Programador de Tareas de Windows; sobrevive a reinicios y suspensión)`,
+              `- **Log:** \`jarvis-vigilias/${id}.log\``,
+              "",
+              "Compruébala con `jarvis_vigilias`; bórrala con `jarvis_desprogramar` (id).",
+            ].join("\n"),
+          }
+        },
+      })
+
+      editor.add({
+        name: "vigilias",
+        description:
+          "Lista las VIGILIAS programadas (tareas de Windows) con su estado real según el log: programada / " +
+          "en_curso / ejecutada / fallida / cancelada, más el estado del Programador y las últimas líneas de su " +
+          "log. Úsala cuando pregunten por las vigilias o antes de programar otra para no duplicar.",
+        input: {
+          type: "object",
+          properties: {},
+          additionalProperties: false,
+        },
+        options: { namespace: "jarvis" },
+        execute: async (_input, context) => {
+          const lista = leerVigilias()
+          if (!lista.length) {
+            return {
+              content:
+                "No hay vigilias programadas.\n\nCrea una con `jarvis_programar` (tipo 'agente' o 'script').",
+            }
+          }
+
+          await context.progress({ status: `Revisando ${lista.length} vigilia(s)` })
+
+          let huboCambios = false
+          const filas: string[] = []
+          const detalle: string[] = []
+
+          for (const v of lista) {
+            const { estado, tail } = estadoSegunLog(v)
+            if (estado !== v.estado) {
+              v.estado = estado
+              huboCambios = true
+            }
+            filas.push(
+              `| \`${v.id}\` | ${v.etiqueta} | ${v.cuando} | ${v.tipo} | ${estadoEmoji(estado)} ${estado} |`,
+            )
+            const win = v.estado === "cancelada" ? "cancelada" : await estadoWindows(v.tarea)
+            detalle.push(
+              `### \`${v.id}\` — ${v.etiqueta} · ${estadoEmoji(estado)} ${estado}`,
+              "",
+              `- Programada: ${v.cuando} · tipo ${v.tipo} · creada ${v.creada}`,
+              `- Tarea: \`${v.tarea}\` — Programador: ${win}`,
+              tail
+                ? "```text\n" + tail.split(/\r?\n/).slice(-8).join("\n") + "\n```"
+                : "- sin log todavía (la tarea aún no ha corrido)",
+              "",
+            )
+          }
+          if (huboCambios) guardarVigilias(lista)
+
+          return {
+            content: [
+              "# Vigilias — Jarvis",
+              "",
+              `_Generado: ${new Date().toISOString()}_`,
+              "",
+              "| id | etiqueta | cuándo | tipo | estado |",
+              "|---|---|---|---|---|",
+              ...filas,
+              "",
+              ...detalle.slice(0, 30),
+            ].join("\n"),
+          }
+        },
+      })
+
+      editor.add({
+        name: "desprogramar",
+        description:
+          "Cancela una vigilia programada: borra su tarea del Programador de Tareas de Windows y la marca " +
+          "como cancelada en jarvis.vigilias.json. Acepta el id (vig-…) o la etiqueta. Úsala cuando el " +
+          "usuario cancele algo que había programado.",
+        input: {
+          type: "object",
+          properties: {
+            id: { type: "string", description: "Id (vig-…) o etiqueta de la vigilia a cancelar." },
+          },
+          required: ["id"],
+          additionalProperties: false,
+        },
+        options: { namespace: "jarvis" },
+        execute: async (input) => {
+          const { id } = input as { id: string }
+          const lista = leerVigilias()
+          const v = lista.find((x) => x.id === id || x.etiqueta.toLowerCase() === id.toLowerCase())
+          if (!v) {
+            return {
+              content:
+                `No hay ninguna vigilia con id o etiqueta "${id}".\n\n` +
+                (lista.length ? "Existentes: " + lista.map((x) => `${x.id} (${x.etiqueta})`).join(", ") : ""),
+            }
+          }
+
+          try {
+            await runCmd("schtasks.exe", ["/delete", "/tn", v.tarea, "/f"], { windowsHide: true })
+          } catch {
+            // La tarea puede no existir ya; seguimos marcándola cancelada.
+          }
+          v.estado = "cancelada"
+          guardarVigilias(lista)
+
+          return { content: `🗑️ Vigilia \`${v.id}\` (${v.etiqueta}) cancelada: tarea ${v.tarea} eliminada.` }
         },
       })
     })

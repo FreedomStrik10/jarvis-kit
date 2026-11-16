@@ -145,9 +145,17 @@ interface Vigilia {
 const SESION_VIGILANTE = "ses_vigilante_jarvis"
 /** Modelo de los despertos: gratis, para no gastar créditos. */
 const MODELO_POR_DEFECTO = "opencode/mimo-v2.6-flash-free"
-/** Reintentos si la cuota gratis está agotada: 12 x 15 min = 3 h de margen. */
+/** Reintentos si la cuota gratis está agotada: 12 x 15 min = 3 h de margen.
+ *  El intervalo vive en la REPETICION de la tarea (no en un Start-Sleep dentro
+ *  de un solo proceso): el bug 2026-11-15 mató el bucle con 0xC000013A al
+ *  suspenderse el PC a las 13:41 y perdió el contador. Ahora cada disparo hace
+ *  UN intento y el contador persiste en <id>.estado.json. */
 const VIG_INTENTOS = 12
-const VIG_ESPERA_S = 900
+const VIG_ESPERA_MIN = 15
+/** Sin marcador final, pasadas estas minutos sin escribir en el log, la vigilia
+ *  se da por interrumpida (proceso muerto) en vez de quedarse "en_curso". */
+const VIG_STALE_AGENTE_MIN = 240 // ventana de reintentos (3 h) + 1 h de margen
+const VIG_STALE_SCRIPT_MIN = 60
 
 const pad2 = (n: number) => String(n).padStart(2, "0")
 
@@ -199,8 +207,26 @@ function descubrirCliOpencode(): string | undefined {
   return candidatos.find((candidato) => existsSync(candidato))
 }
 
-/** XML de tarea: dispara a la hora, y si el PC dormía la ejecuta al reanudar. */
-function taskXml(o: { desc: string; start: Date; ps1: string; workdir: string }): string {
+/** XML de tarea: dispara a la hora, y si el PC dormía la ejecuta al reanudar.
+ *  `repiteMin` añade una repetición cada N minutos durante `duraMin` (vigilias
+ *  tipo agente: cada disparo es un intento, para sobrevivir a suspensiones). */
+function taskXml(o: {
+  desc: string
+  start: Date
+  ps1: string
+  workdir: string
+  repiteMin?: number
+  duraMin?: number
+}): string {
+  const repeticion = o.repiteMin
+    ? [
+        "      <Repetition>",
+        `        <Interval>PT${o.repiteMin}M</Interval>`,
+        `        <Duration>PT${o.duraMin ?? o.repiteMin * VIG_INTENTOS}M</Duration>`,
+        "        <StopAtDurationEnd>false</StopAtDurationEnd>",
+        "      </Repetition>",
+      ]
+    : []
   return [
     '<?xml version="1.0" encoding="UTF-16"?>',
     '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
@@ -210,6 +236,7 @@ function taskXml(o: { desc: string; start: Date; ps1: string; workdir: string })
     "  <Triggers>",
     "    <TimeTrigger>",
     `      <StartBoundary>${localIso(o.start)}</StartBoundary>`,
+    ...repeticion,
     "      <Enabled>true</Enabled>",
     "    </TimeTrigger>",
     "  </Triggers>",
@@ -273,7 +300,10 @@ function telegramHelper(envFile: string): string {
   ].join("\r\n")
 }
 
-/** Lanzador tipo agente: reintenta `opencode run` si la cuota gratis está agotada. */
+/** Lanzador tipo agente: UN intento por disparo (la repetición de la tarea cada
+ *  `VIG_ESPERA_MIN` es el reintento). El contador vive en <id>.estado.json, así
+ *  que una suspensión o un cierre de consola no pierde el progreso (bug
+ *  2026-11-15: el bucle Start-Sleep murió con 0xC000013A al suspender el PC). */
 function ps1Agente(o: {
   id: string
   etiqueta: string
@@ -283,21 +313,41 @@ function ps1Agente(o: {
   log: string
   txt: string
   envFile: string
+  estado: string
 }): string {
   return [
     "# Jarvis vigilia (agente) - generado por jarvis.programar. No editar a mano.",
+    "# Cada ejecucion hace UN intento; el Programador repite cada 15 min (3 h).",
+    "# El contador de intentos vive en el fichero .estado.json (sobrevive a",
+    "# suspensiones y cierres de consola).",
     '$ErrorActionPreference = "Continue"',
     `$log = ${psQuote(o.log)}`,
+    `$estadoFile = ${psQuote(o.estado)}`,
     "function Log($m) {",
     '  $line = "[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $m',
     "  [System.IO.File]::AppendAllText($log, $line + [char]10, (New-Object System.Text.UTF8Encoding($false)))",
     "}",
+    "function Leer-Estado {",
+    "  if (Test-Path -LiteralPath $estadoFile) {",
+    "    try { return (Get-Content -LiteralPath $estadoFile -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { }",
+    "  }",
+    "  return @{ intentos = 0; ok = $false }",
+    "}",
+    "function Guardar-Estado($e) {",
+    "  ($e | ConvertTo-Json -Compress) | Set-Content -LiteralPath $estadoFile -Encoding UTF8",
+    "}",
     telegramHelper(o.envFile),
     `Set-Location -LiteralPath ${psQuote(o.workdir)}`,
-    `Log "=== vigilia ${o.id} iniciada (agente) ==="`,
-    "$ok = $false",
-    `for ($i = 1; $i -le ${VIG_INTENTOS}; $i++) {`,
-    `  Log ("intento " + $i + "/" + ${VIG_INTENTOS})`,
+    "$e = Leer-Estado",
+    "if ($e.ok) { exit 0 }",
+    `if ([int]$e.intentos -ge ${VIG_INTENTOS}) {`,
+    `  Log "=== VIGILIA FALLIDA ==="`,
+    `  Send-Telegram "Jarvis: la vigilia ${o.id} (${o.etiqueta}) ha fallado tras ${VIG_INTENTOS} intentos (probable limite de cuota). Revisa jarvis-vigilias/${o.id}.log"`,
+    "  exit 1",
+    "}",
+    "$e.intentos = [int]$e.intentos + 1",
+    "Guardar-Estado $e",
+    `Log ("=== vigilia ${o.id} iniciada (agente, intento " + $e.intentos + "/" + ${VIG_INTENTOS} + ") ===")`,
     '  $out = ""',
     "  $code = -1",
     "  try {",
@@ -309,15 +359,14 @@ function ps1Agente(o: {
     "    $code = -1",
     "  }",
     '  Log ("exit=" + $code + " :: " + $out.Trim())',
-    "  if ($code -eq 0) { $ok = $true; break }",
-    `  if ($i -lt ${VIG_INTENTOS}) { Start-Sleep -Seconds ${VIG_ESPERA_S} }`,
-    "}",
-    "if ($ok) {",
+    "if ($code -eq 0) {",
     `  Log "=== VIGILIA OK ==="`,
-    "} else {",
-    `  Log "=== VIGILIA FALLIDA ==="`,
-    `  Send-Telegram "Jarvis: la vigilia ${o.id} (${o.etiqueta}) ha fallado tras ${VIG_INTENTOS} intentos (probable limite de cuota). Revisa jarvis-vigilias/${o.id}.log"`,
+    "  $e.ok = $true",
+    "  Guardar-Estado $e",
+    "  exit 0",
     "}",
+    `Log ("intento " + $e.intentos + "/" + ${VIG_INTENTOS} + " fallido; el Programador reintentara en ${VIG_ESPERA_MIN} min")`,
+    "exit 0",
     "",
   ].join("\r\n")
 }
@@ -465,18 +514,32 @@ export default Plugin.define({
       writeFileSync(vigFile(), JSON.stringify(lista, null, 2), "utf8")
     }
 
-    /** Estado real a partir de los marcadores del log (fuente de verdad). */
+    /** Estado real a partir de los marcadores del log (fuente de verdad).
+     *  Reglas: (1) cancelada manda sobre cualquier log viejo; (2) marcador final
+     *  = ejecutada/fallida; (3) sin marcador final, si el log lleva más de la
+     *  ventana esperada sin escribirse, el proceso murió → fallida (antes
+     *  quedaba "en_curso" para siempre, bug 2026-11-15). */
     const estadoSegunLog = (v: Vigilia): { estado: VigiliaEstado; tail: string } => {
       const cancelada = v.estado === "cancelada"
       const log = v.ps1.replace(/\.ps1$/i, ".log")
       if (!existsSync(log)) return { estado: cancelada ? "cancelada" : "programada", tail: "" }
       const texto = readFileSync(log, "utf8")
       const tail = texto.slice(-1500)
-      if (texto.includes("VIGILIA OK") || texto.includes("SCRIPT OK")) return { estado: "ejecutada", tail }
+      if (texto.includes("VIGILIA OK") || texto.includes("SCRIPT OK"))
+        return { estado: cancelada ? "cancelada" : "ejecutada", tail }
       if (texto.includes("VIGILIA FALLIDA") || texto.includes("SCRIPT FALLIDO"))
-        return { estado: "fallida", tail }
-      if (texto.includes("iniciada")) return { estado: "en_curso", tail }
-      return { estado: cancelada ? "cancelada" : "programada", tail }
+        return { estado: cancelada ? "cancelada" : "fallida", tail }
+      if (cancelada) return { estado: "cancelada", tail }
+      if (texto.includes("iniciada")) {
+        const mtime = statSync(log).mtimeMs
+        const staleMin = v.tipo === "agente" ? VIG_STALE_AGENTE_MIN : VIG_STALE_SCRIPT_MIN
+        if (Date.now() - mtime > staleMin * 60_000) {
+          const edad = Math.round((Date.now() - mtime) / 60_000)
+          return { estado: "fallida", tail: tail + `\n[interrumpida: sin escritura en el log desde hace ${edad} min]` }
+        }
+        return { estado: "en_curso", tail }
+      }
+      return { estado: "programada", tail }
     }
 
     /** Estado en el Programador de Tareas (cadena localizada; solo informativa). */
@@ -827,6 +890,7 @@ export default Plugin.define({
           const log = resolve(dir, `${id}.log`)
           const xmlPath = resolve(dir, `${id}.xml`)
           const txt = resolve(dir, `${id}.txt`)
+          const estadoFile = resolve(dir, `${id}.estado.json`)
           const nombre = etiqueta?.trim() || id
           const envFile =
             [resolve(locationDir, ".env"), resolve(HERE, "..", ".env")].find((f) => existsSync(f)) ??
@@ -852,7 +916,7 @@ export default Plugin.define({
             )
             writeFileSync(
               ps1,
-              ps1Agente({ id, etiqueta: nombre, cli: cli!, modelo: MODELO_POR_DEFECTO, workdir: locationDir, log, txt, envFile }),
+              ps1Agente({ id, etiqueta: nombre, cli: cli!, modelo: MODELO_POR_DEFECTO, workdir: locationDir, log, txt, envFile, estado: estadoFile }),
               "utf8",
             )
           } else {
@@ -865,7 +929,16 @@ export default Plugin.define({
 
           writeFileSync(
             xmlPath,
-            "\uFEFF" + taskXml({ desc: `Jarvis: ${nombre}`, start: when, ps1, workdir: locationDir }),
+            "\uFEFF" +
+              taskXml({
+                desc: `Jarvis: ${nombre}`,
+                start: when,
+                ps1,
+                workdir: locationDir,
+                ...(tipo === "agente"
+                  ? { repiteMin: VIG_ESPERA_MIN, duraMin: VIG_ESPERA_MIN * VIG_INTENTOS }
+                  : {}),
+              }),
             "utf16le",
           )
 
@@ -901,7 +974,7 @@ export default Plugin.define({
               "",
               `- **Etiqueta:** ${nombre}`,
               `- **Cuándo:** ${localIso(when)} (local, en ${rel} min)`,
-              `- **Tipo:** ${tipo === "agente" ? `agente — reintentos hasta ${VIG_INTENTOS}× (${Math.round((VIG_INTENTOS * VIG_ESPERA_S) / 60)} min) si la cuota gratis está agotada` : "script — sin modelo, determinista"}`,
+              `- **Tipo:** ${tipo === "agente" ? `agente — hasta ${VIG_INTENTOS} intentos, 1 cada ${VIG_ESPERA_MIN} min (tarea repetida; contador en .estado.json, sobrevive a suspensiones)` : "script — sin modelo, determinista"}`,
               `- **Tarea:** \`${tarea}\` (Programador de Tareas de Windows; sobrevive a reinicios y suspensión)`,
               `- **Log:** \`jarvis-vigilias/${id}.log\``,
               "",

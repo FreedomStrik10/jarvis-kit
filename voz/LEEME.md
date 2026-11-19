@@ -39,6 +39,21 @@ umbral, baja `umbral_despertar` en `config-voz.json` (prueba 0.35).
 - `umbral_voz_mult` / `umbral_voz_min`: cuánto por encima del ruido de fondo
   hay que hablar para empezar a grabar (2,5 x base, minimo 500).
 
+### Si el arranque muere con "Invalid device" (fix 2026-11-19)
+
+La lista de micros **se renumera** al conectar auriculares BT (Nothing Ear /
+JBL FREE II): el índice de `dispositivo_entrada` en `config-voz.json` dejó de
+apuntar al micro de 16 kHz y PortAudio devolvía `-9996`, tumbo el cerebro al
+arrancar. Arreglado en dos capas:
+
+- `jarvis_voz.py` reintenta con el default de Windows si el índice no abre.
+- Si vuelve a pasar: mira `voz/jarvis-voz.log` (`micro: usando el dispositivo
+  [N] ...`), comprueba con `uv run --python 3.12` un `sd.query_devices()` y
+  pon en el config el índice de «Conjunto de microfonos 3/4» a 16 kHz.
+
+El cerebro vive en la tarea programada **JarvisVoz** (arranca al iniciar
+sesión; `Start-ScheduledTask -TaskName JarvisVoz` para lanzarla a mano).
+
 ### Autochequeo (no usa microfono ni manda a Telegram)
 
     powershell -NoProfile -ExecutionPolicy Bypass -File voz\iniciar-jarvis.ps1 -SelfTest

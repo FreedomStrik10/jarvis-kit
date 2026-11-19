@@ -290,8 +290,13 @@ class Oidos:
         # silencio digital, y el [21] murio sin entregar nunca un bloque
         # (probado con centinela: sd.rec devolvia buffers BASURA de np.empty).
         # El que si capta la habitacion (senal identica a [19], r=0.988) es el
-        # [20] 'Conjunto de microfonos 3' a 16 kHz nativos. Se ajusta en
+        # 'Conjunto de microfonos 3' a 16 kHz nativos. Se ajusta en
         # config-voz.json; si no existe el indice, se usa el default.
+        # Fix 2026-11-19: la lista SE RENUMERA al conectar auriculares BT
+        # (Nothing Ear / JBL FREE II): el indice 20 dejo de ser el micro de
+        # 16 kHz y abrirlo daba PaErrorCode -9996. Ahora es el [21]. Ademas,
+        # si el indice configurado no abre, se cae al default en vez de
+        # tumbar el cerebro (ver mas abajo).
         dev = CFG.get("dispositivo_entrada")
         # Ganancia digital: el array capta muy bajo (voz ~150 RMS de pico en
         # pruebas). Se aplica en _cb con clip, asi que amplifica tambien el
@@ -310,7 +315,21 @@ class Oidos:
                     log(f"micro: el dispositivo [{dev}] no existe; uso el default")
             except Exception as e:
                 log(f"micro: no puedo fijar [{dev}] ({e}); uso el default")
-        self._stream = sd.InputStream(**kwargs)
+        self._stream = self._abrir(kwargs)
+
+    @staticmethod
+    def _abrir(kwargs: dict):
+        # Fix 2026-11-19: si el indice configurado existe pero PortAudio lo
+        # rechaza (lista renumerada por BT, -9996), reintentamos sin fijar
+        # dispositivo (default de Windows) en vez de morir al arrancar.
+        try:
+            return sd.InputStream(**kwargs)
+        except Exception as e:
+            if "device" not in kwargs:
+                raise
+            log(f"micro: [{kwargs['device']}] no abre ({e}); reintento con el default")
+            kwargs = {k: v for k, v in kwargs.items() if k != "device"}
+            return sd.InputStream(**kwargs)
 
     def _cb(self, datos, frames, tiempo, estado):
         if self.activo:

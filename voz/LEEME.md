@@ -54,6 +54,28 @@ arrancar. Arreglado en dos capas:
 El cerebro vive en la tarea programada **JarvisVoz** (arranca al iniciar
 sesión; `Start-ScheduledTask -TaskName JarvisVoz` para lanzarla a mano).
 
+### Watchdog (fix 2026-11-20)
+
+El cerebro puede morir o quedarse colgado **sin avisar** (el 20-11 a las
+12:59 una tormenta de mantenimiento de Windows —Update + Office +Defender—
+lo dejó bloqueado en la lectura de audio: proceso vivo, CPU 0, sin escribir).
+Por eso corre la tarea **JarvisVozWatchdog** (cada 15 min + al iniciar
+sesión), que:
+
+1. comprueba que hay un proceso `jarvis_voz` **y** que `jarvis-voz.log` se
+   escribe (el cerebro anota `escuchando...` cada ~15 s);
+2. si el log está viejo, espera 40 s y vuelve a mirar (**dos muestras**: así
+   un PC que acaba de despertar de suspensión no provoca un relanzado en
+   falso);
+3. si está confirmado muerto/colgado, corta la tarea, mata los python
+   huérfanos (`Stop-ScheduledTask` NO los mata — el 20-11 quedaron dos
+   cerebros a la vez) y relanza por `JarvisVoz`, exigiendo una escritura
+   **posterior** al relanzado.
+
+Todo queda en `voz/watchdog-voz.log` (solo anota incidencias). Si la voz
+está caída y el watchdog no la levanta en 15 min, mira ese log: dirá por
+qué. Script: `voz/watchdog-voz.ps1` (prueba manual con `-File`).
+
 ### Autochequeo (no usa microfono ni manda a Telegram)
 
     powershell -NoProfile -ExecutionPolicy Bypass -File voz\iniciar-jarvis.ps1 -SelfTest

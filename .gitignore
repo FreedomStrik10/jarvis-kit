@@ -34,3 +34,8 @@ voz/*.original.xml
 # Vigilias (tareas programadas de Windows): rutas de ESTA maquina + logs.
 jarvis.vigilias.json
 jarvis-vigilias/
+
+# Salud y historial del Jarvis: estado local generado por las tareas.
+scripts/salud.log
+scripts/salud-estado.json
+historial/

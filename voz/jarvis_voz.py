@@ -90,13 +90,36 @@ EST = cargar_json(ESTADO, {"repliegue": False, "sesion": None})
 # Utilidades
 # --------------------------------------------------------------------------
 
+# El log lo escribe el PROPIO cerebro: antes lo redirigia la tarea con *>> y
+# el descriptor quedaba abierto toda la sesion, asi que NADIE podia rotarlo
+# (el fichero crecia sin limite). Rotacion a los 5 MB: lo actual pasa a
+# jarvis-voz.log.1 y se sigue escribiendo en jarvis-voz.log.
+LOG_VOZ = AQUI / "jarvis-voz.log"
+LOG_VOZ_LIMITE = 5 * 1024 * 1024
+_LOG_LOCK = threading.Lock()
+
 def log(msg: str) -> None:
     # ASCII en consola (cp1252); los acentos del codigo solo viven en el archivo.
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    print(f"[jarvis] {msg}", flush=True)
+    linea = "[%s] [jarvis] %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    # En consola interactiva se imprime en vivo; en tarea redirigida, stdout
+    # solo guardaria ruido de uv: el archivo de abajo es la fuente de verdad.
+    try:
+        if sys.stdout is not None and sys.stdout.isatty():
+            print(linea, flush=True)
+    except Exception:
+        pass
+    try:
+        with _LOG_LOCK:
+            if LOG_VOZ.exists() and LOG_VOZ.stat().st_size > LOG_VOZ_LIMITE:
+                os.replace(LOG_VOZ, LOG_VOZ.with_name("jarvis-voz.log.1"))
+            with open(LOG_VOZ, "a", encoding="utf-8") as f:
+                f.write(linea + "\n")
+    except Exception:
+        pass
 
 def descubrir_cli_opencode() -> str | None:
     if CFG.get("ruta_cli_opencode"):

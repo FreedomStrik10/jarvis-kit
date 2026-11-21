@@ -22,6 +22,19 @@ param(
 $ErrorActionPreference = "Stop"
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Definition
 
+# Log de consola (ruido de uv + tracebacks): lo redirige la tarea con *>> y
+# el descriptor queda abierto toda la sesion, asi que NADIE puede rotarlo
+# mientras corre. Se rota AQUI, al arrancar, cuando el de la sesion anterior
+# ya esta cerrado. El log REAL (jarvis-voz.log) lo escribe el cerebro con
+# rotacion propia; ver voz/LEEME.md.
+$Consola = Join-Path $Here "jarvis-voz.consola.log"
+try {
+  if ((Test-Path -LiteralPath $Consola) -and (Get-Item -LiteralPath $Consola).Length -gt 5MB) {
+    $col = Get-Content -LiteralPath $Consola -Tail 2000
+    [System.IO.File]::WriteAllLines($Consola, $col, (New-Object System.Text.UTF8Encoding($false)))
+  }
+} catch { }
+
 # uv: el que ya hay en esta maquina (o el del PATH).
 $uv = "C:\Users\adria\.local\bin\uv.exe"
 if (-not (Test-Path -LiteralPath $uv)) {

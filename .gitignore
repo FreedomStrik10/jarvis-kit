@@ -26,6 +26,10 @@ __pycache__/
 # Cada equipo lo crea en su primera interaccion.
 voz/estado-voz.json
 voz/*.log
+voz/*.log.*
+voz/*.codigo
+# Copia de seguridad del XML de la tarea antes de tocarla: solo local.
+voz/*.original.xml
 
 # Vigilias (tareas programadas de Windows): rutas de ESTA maquina + logs.
 jarvis.vigilias.json

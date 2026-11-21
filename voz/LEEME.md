@@ -76,6 +76,35 @@ Todo queda en `voz/watchdog-voz.log` (solo anota incidencias). Si la voz
 está caída y el watchdog no la levanta en 15 min, mira ese log: dirá por
 qué. Script: `voz/watchdog-voz.ps1` (prueba manual con `-File`).
 
+### Forensis del asesino (fix 2026-11-21)
+
+El watchdog ahora deja rastro de la **causa** de cada muerte:
+
+- `voz/watchdog-voz.codigo` — el `LastTaskResult` de la tarea `JarvisVoz`.
+  Solo se reescribe si el código **cambia**, y los sanos (0, 267008,
+  267009) no se registran en el log. Así la próxima vez que maten al
+  cerebro tendremos **hora exacta y código** (p. ej. `0xC000013A`).
+- Al detectar una muerte, `Dump-Forense` vuelca a `watchdog-voz.log` las
+  últimas 30 min de `query session` + eventos de
+  `TerminalServices-LocalSessionManager/Operational` y
+  `RemoteConnectionManager` — es la correlación RDP→muerte que falta.
+
+(La bitácora `Task Scheduler/Operational` sigue **apagada**: habilitarla
+exige admin — `wevtutil sl ... /e:true` da Access Denied en esta máquina.)
+
+### Rotación del log (fix 2026-11-21)
+
+- **`jarvis-voz.log`** lo escribe el propio cerebro (`jarvis_voz.py`):
+  líneas con timestamp `[YYYY-MM-DD HH:MM:SS]`, rotación automática a
+  `jarvis-voz.log.1` al llegar a **5 MB**, UTF-8 sin BOM, bloqueado con
+  lock entre escrituras. El antiguo volcado mixto (UTF-16 de PowerShell)
+  está archivado en `.1` por si acaso.
+- **`jarvis-voz.consola.log`** recibe lo que antes iba a `jarvis-voz.log`
+  por redirección de la tarea (`*>>`): ruido de `uv` y tracebacks. Ese
+  descriptor queda abierto toda la sesión, por eso **nadie puede rotarlo
+  mientras corre**: se recorta en el arranque (`iniciar-jarvis.ps1`),
+  cuando el de la sesión anterior ya está cerrado.
+
 ### Autochequeo (no usa microfono ni manda a Telegram)
 
     powershell -NoProfile -ExecutionPolicy Bypass -File voz\iniciar-jarvis.ps1 -SelfTest

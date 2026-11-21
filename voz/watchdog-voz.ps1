@@ -50,6 +50,55 @@ function Get-UltimaEscritura {
   if (Test-Path -LiteralPath $logVoz) { (Get-Item -LiteralPath $logVoz).LastWriteTime } else { $null }
 }
 
+# --- 0. Forense: codigo de salida de la tarea ------------------------------
+# Muertes historicas con 0xC000013A (cierre de consola) sin rastro: ahora
+# cada turno anota el LastTaskResult para tener HORA EXACTA y CODIGO de la
+# proxima muerte. Solo se registra si el codigo CAMBIA (evita ruido diario).
+$codFile = Join-Path $raiz "watchdog-voz.codigo"
+$info0 = Get-ScheduledTaskInfo -TaskName $tarea -ErrorAction SilentlyContinue
+if ($info0) {
+  $codigo = $info0.LastTaskResult
+  $codAnterior = $null
+  if (Test-Path -LiteralPath $codFile) { $codAnterior = [int](Get-Content -LiteralPath $codFile -Raw).Trim() }
+  $conocidoBueno = ($codigo -eq 0 -or $codigo -eq 267008 -or $codigo -eq 267009)
+  if ($codigo -ne $codAnterior) {
+    if (-not $conocidoBueno) {
+      $hex = "0x{0:X8}" -f $codigo
+      Registrar ("ULTIMO RESULTADO de ${tarea}: " + $hex + " (" + $codigo + ") " +
+                 "ultimo arranque " + $info0.LastRunTime.ToString("yyyy-MM-dd HH:mm:ss"))
+    }
+    [IO.File]::WriteAllText($codFile, [string]$codigo, (New-Object System.Text.UTF8Encoding($false)))
+  }
+}
+
+# --- 0b. Volcado forense al detectar una muerte ----------------------------
+# Si al cerebro lo matan, antes de relanzarlo se vuelcan los eventos de
+# sesion/Conexion RDP de los ultimos 30 min: es lo que falta hoy para
+# identificar al asesino (la correlacion RDP->muerte es sospechosa).
+function Dump-Forense {
+  $l = @("== FORENSE " + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + " ==")
+  try {
+    $ses = (query session 2>&1 | Out-String) -replace "`r`n", " | "
+    $l += "sessions: " + $ses.Trim()
+  } catch { }
+  foreach ($nombre in @(
+      "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational",
+      "Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational")) {
+    try {
+      $ev = Get-WinEvent -LogName $nombre -MaxEvents 40 -ErrorAction Stop |
+            Where-Object { $_.TimeCreated -gt (Get-Date).AddMinutes(-30) } |
+            Sort-Object TimeCreated
+      foreach ($e in $ev) {
+        $msg = ($e.Message -replace "\s+", " ")
+        if ($msg.Length -gt 110) { $msg = $msg.Substring(0, 110) }
+        $l += ("  " + $e.TimeCreated.ToString("HH:mm:ss") + " [" +
+               ($nombre.Split("/")[-1]) + " id=" + $e.Id + "] " + $msg)
+      }
+    } catch { $l += "  (sin eventos: $nombre)" }
+  }
+  Registrar ($l -join "`n")
+}
+
 # --- 1. Estado ------------------------------------------------------------
 $proc = Get-ProcesoVoz
 if (-not $proc) {
@@ -85,6 +134,9 @@ if (-not $proc) {
 }
 
 if (-not $razon) { exit 0 }
+
+# Se detecto una muerte: volcar el contexto de sesion ANTES de relanzar.
+Dump-Forense
 
 # --- 2. Preparar el relanzado --------------------------------------------
 $t = Get-ScheduledTask -TaskName $tarea -ErrorAction SilentlyContinue

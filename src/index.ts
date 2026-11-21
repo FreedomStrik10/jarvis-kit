@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin"
 import { execFile } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
-import { dirname, resolve } from "node:path"
+import { basename, dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 
@@ -756,6 +756,193 @@ export default Plugin.define({
       })
 
       editor.add({
+        name: "resumen",
+        description:
+          "Resumen compacto de una mirada de TODO: una línea por proyecto enlazado (archivo de estado más " +
+          "reciente + campos clave) y el estado local del Jarvis (voz, última pasada de salud, incidencias del " +
+          "watchdog y vigilias de hoy). Úsala para /jarvis-resumen o para contestar en corto «¿cómo van los " +
+          "proyectos?»; para el informe completo usa jarvis_estado.",
+        input: {
+          type: "object",
+          properties: {
+            proyecto: {
+              type: "string",
+              description: "Filtro opcional: id o nombre parcial de un proyecto (p. ej. \"trading\").",
+            },
+          },
+          additionalProperties: false,
+        },
+        options: { namespace: "jarvis" },
+        execute: async (input, context) => {
+          const { proyecto } = input as { proyecto?: string }
+          const projects = registry()
+
+          if (!projects.length) {
+            return {
+              content:
+                "El Jarvis no tiene proyectos enlazados.\n" +
+                "Copia `jarvis.projects.example.json` a `jarvis.projects.json` en la raíz y ajusta las rutas " +
+                "(guía: docs/INSTALACION.md).",
+            }
+          }
+
+          const { selected, error } = seleccionar(projects, proyecto)
+          if (error) return { content: error }
+
+          await context.progress({ status: `Resumiendo ${selected.length} proyecto(s)` })
+
+          const now = Date.now()
+          const d = new Date(now)
+          const pad = (n: number) => String(n).padStart(2, "0")
+          const hoy = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+
+          const haceTxt = (ms: number): string => {
+            const min = Math.round((now - ms) / 60000)
+            if (min < 1) return "ahora mismo"
+            if (min < 60) return `hace ${min} min`
+            const h = Math.round(min / 60)
+            if (h < 48) return `hace ${h} h`
+            return `hace ${Math.round(h / 24)} d`
+          }
+
+          /** Primer archivo existente entre la raíz del kit y el dir de ubicación. */
+          const local = (sub: string): string | undefined =>
+            [resolve(HERE, "..", sub), resolve(locationDir, sub)].find((f) => existsSync(f))
+
+          /** Escalar a texto (cadenas largas truncadas); null si no es escalar. */
+          const escalar = (v: unknown): string | null => {
+            if (typeof v === "string") return v.length > 48 ? v.slice(0, 45) + "…" : v
+            if (typeof v === "number" || typeof v === "boolean") return String(v)
+            return null
+          }
+
+          const out: string[] = [
+            `# Resumen — Jarvis (${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC)`,
+            "",
+            "**Proyectos**",
+          ]
+
+          for (const project of selected) {
+            if (!existsSync(project.path)) {
+              out.push(`- ${project.name}: 🚨 ruta ausente`)
+              continue
+            }
+
+            let mejor: { abs: string; mtime: number } | undefined
+            for (const relative of project.files) {
+              const abs = resolve(project.path, relative)
+              if (!existsSync(abs)) continue
+              const mtime = statSync(abs).mtimeMs
+              if (!mejor || mtime > mejor.mtime) mejor = { abs, mtime }
+            }
+            if (!mejor) {
+              out.push(`- ${project.name}: 🚨 sin archivos de estado`)
+              continue
+            }
+
+            // Del JSON más reciente: escalares primero, luego arrays (longitud),
+            // luego objetos (2 subcampos); 4 como máximo para que quepa en una línea.
+            let detalle = ""
+            if (mejor.abs.toLowerCase().endsWith(".json")) {
+              try {
+                const parsed = JSON.parse(readFileSync(mejor.abs, "utf8")) as Record<string, unknown>
+                const keys = project.keys ?? Object.keys(parsed).slice(0, 8)
+                const candidatos: { prioridad: number; texto: string }[] = []
+                for (const key of keys) {
+                  if (!(key in parsed)) continue
+                  const v = parsed[key]
+                  const s = escalar(v)
+                  if (s !== null) {
+                    candidatos.push({ prioridad: 0, texto: `${key}=${s}` })
+                    continue
+                  }
+                  if (Array.isArray(v)) {
+                    candidatos.push({ prioridad: 1, texto: `${key}=${v.length}` })
+                    continue
+                  }
+                  if (v && typeof v === "object") {
+                    const subs = Object.entries(v as Record<string, unknown>)
+                      .map(([sk, sv]) => ({ sk, s: escalar(sv) }))
+                      .filter((x) => x.s !== null)
+                      .slice(0, 2)
+                    if (subs.length) {
+                      candidatos.push({
+                        prioridad: 2,
+                        texto: subs.map((x) => `${key}.${x.sk}=${x.s}`).join(", "),
+                      })
+                    }
+                  }
+                }
+                candidatos.sort((a, b) => a.prioridad - b.prioridad)
+                const picked = candidatos.slice(0, 4).map((c) => c.texto)
+                if (picked.length) detalle = " — " + picked.join(", ")
+              } catch {
+                /* sin detalle */
+              }
+            }
+            out.push(`- ${project.name}: ${haceTxt(mejor.mtime)} (${basename(mejor.abs)})${detalle}`)
+          }
+
+          out.push("", "**Jarvis**")
+
+          const logVoz = local("voz/jarvis-voz.log")
+          if (!logVoz) {
+            out.push("- Voz: 🚨 sin voz/jarvis-voz.log")
+          } else {
+            const edad = now - statSync(logVoz).mtimeMs
+            if (edad <= 180_000) out.push(`- Voz: ✅ escribiendo hace ${Math.max(1, Math.round(edad / 1000))} s`)
+            else if (edad <= 600_000) out.push(`- Voz: ⏳ log hace ${Math.round(edad / 60000)} min`)
+            else out.push(`- Voz: 🚨 log sin escribir desde ${Math.round(edad / 60000)} min`)
+          }
+
+          let saludTxt = "sin datos (falta scripts/salud.log)"
+          const saludLog = local("scripts/salud.log")
+          if (saludLog) {
+            const lineas = readFileSync(saludLog, "utf8").split(/\r?\n/).filter((l) => l.trim())
+            const ult = lineas[lineas.length - 1] ?? ""
+            saludTxt = ult.includes("FALLOS") ? `⚠️ ${ult}` : `✅ ${ult}`
+          }
+          out.push(`- Salud: ${saludTxt}`)
+
+          let incHoy = 0
+          const wdLog = local("voz/watchdog-voz.log")
+          if (wdLog) {
+            incHoy = readFileSync(wdLog, "utf8")
+              .split(/\r?\n/)
+              .filter(
+                (l) =>
+                  l.startsWith(`[${hoy}]`) &&
+                  /(CAIDO|COLGADO|RELANZADO|ULTIMO RESULTADO)/.test(l),
+              ).length
+          }
+
+          const conteo: Partial<Record<VigiliaEstado, number>> = {}
+          for (const v of leerVigilias()) {
+            if (!v.cuando.startsWith(hoy)) continue
+            const est = estadoSegunLog(v).estado
+            conteo[est] = (conteo[est] ?? 0) + 1
+          }
+          const uno: Record<string, [string, string]> = {
+            ejecutada: ["ejecutada", "ejecutadas"],
+            fallida: ["fallida", "fallidas"],
+            en_curso: ["en curso", "en curso"],
+            programada: ["programada", "programadas"],
+            cancelada: ["cancelada", "canceladas"],
+          }
+          const partes = (Object.keys(uno) as VigiliaEstado[])
+            .filter((k) => conteo[k])
+            .map((k) => {
+              const n = conteo[k]!
+              return `${n} ${n === 1 ? uno[k][0] : uno[k][1]}`
+            })
+          const vigTxt = partes.length ? partes.join(", ") : "ninguna hoy"
+          out.push(`- Watchdog hoy: ${incHoy} incidencia(s) · Vigilias hoy: ${vigTxt}`)
+
+          return { content: out.join("\n") }
+        },
+      })
+
+      editor.add({
         name: "alerta",
         description:
           "Envía una alerta corta a Telegram. Úsala cuando el usuario pida avisar de algo, o cuando detectes " +
@@ -1134,6 +1321,31 @@ export default Plugin.define({
               "  (3) si hay 🚨, sugiere `/alerta <texto>` pero NO envíes la alerta sin que el usuario lo pida.",
               "- Un archivo obsoleto NO es incidencia crítica si su proyecto puede estar fuera de su horario;",
               "  dilo con calma y no asumas fallo.",
+              "",
+              "--- Petición original del usuario ---",
+              prompt.text || "(sin texto adicional)",
+            ].join("\n"),
+          })
+        },
+      })
+
+      editor.add({
+        name: "jarvis-resumen",
+        description: "Resumen corto de una mirada: proyectos enlazados + voz/salud/vigilias del Jarvis (solo lectura)",
+        execute: async ({ sessionID, prompt, delivery }) => {
+          await ctx.session.prompt({
+            ...prompt,
+            sessionID,
+            delivery,
+            text: [
+              "Resume en pocas líneas el estado general con la herramienta `jarvis_resumen`.",
+              "",
+              "Reglas:",
+              "- **Solo lectura**: no modifiques, crees ni borres nada en ningún proyecto.",
+              "- Devuelve un resumen MUY corto: una línea por proyecto y una línea de infraestructura",
+              "  del Jarvis (voz, salud, watchdog y vigilias). Máximo 8 líneas; sin tablas ni bloques de código.",
+              "- Si la salud reporta FALLOS, añade al final exactamente esos fallos en una línea",
+              "  (NO envíes alertas ni toques nada: solo informa).",
               "",
               "--- Petición original del usuario ---",
               prompt.text || "(sin texto adicional)",

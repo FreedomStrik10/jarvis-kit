@@ -18,6 +18,9 @@ Hoy enlaza:
 | `jarvis_estado` | La herramienta que lo alimenta — acepta `proyecto` para filtrar |
 | `/alerta <texto>` → `jarvis_alerta` | Envía un aviso a Telegram (`info` · `aviso` · `critico`) |
 | `/jarvis-salud` → `jarvis_salud` | Diagnóstico de salud (frescura de los archivos de estado) de todos los proyectos — ✅ / ⏳ / 🚨, solo lectura |
+| `jarvis_resumen` / `/jarvis-resumen` | Resumen de una mirada: una línea por proyecto + voz, salud, watchdog y vigilias de hoy (solo lectura) |
+| `JarvisSalud` (tarea) | Cada 15 min: chequeo unificado (voz, MT5 en ventana, vigilias de hoy, disco) — Telegram **solo en fallo** |
+| `JarvisHistorial` (tarea) | Cada día 17:40: snapshot a `historial/historial.jsonl` + **informe semanal por Telegram los domingos** |
 | `jarvis_programar` | Programa una **vigilia** en el Programador de Tareas de Windows (tipo `agente` o `script`) — sobrevive a reinicios y suspensión del PC; las tipo `agente` reintentan 1× cada 15 min (3 h) con el contador en `.estado.json`, así que una suspensión no pierde el progreso |
 | `jarvis_vigilias` | Lista las vigilias con su estado real (programada · en_curso · ejecutada · fallida —incluidas las interrumpidas por proceso muerto— · cancelada) + últimas líneas de su log |
 | `jarvis_desprogramar` | Cancela una vigilia (borra la tarea de Windows) |

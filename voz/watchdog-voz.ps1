@@ -98,15 +98,27 @@ $minArranque = ((Get-Date) - $info.LastRunTime).TotalMinutes
 
 if ($t.State -eq "Running") {
   if ($minArranque -lt 4) {
-    # La tarea arranco hace instantes: uv/python estan arrancando. Tocar ahora
-    # mataria un arranque legitimo. Se deja para la proxima vuelta.
-    Registrar "$razon -> ESPERO: $tarea arranco hace " +
-              [math]::Round($minArranque,1) + " min, debe estar arrancando"
-    exit 0
+    # La tarea arranco hace instantes: uv/python estan arrancando. Se esperan
+    # 75 s y se vuelve a mirar antes de darlo por bueno: el 21-11 mataron al
+    # cerebro 30 s despues de arrancar y sin esta espera el watchdog lo daba
+    # por sano y se iba a casa.
+    Registrar ("$razon -> ESPERO: $tarea arranco hace " +
+               [math]::Round($minArranque,1) + " min; espero 75 s a confirmar")
+    Start-Sleep -Seconds 75
+    if (Get-ProcesoVoz) { exit 0 }   # arranco y sigue vivo: no se toca nada
+    # El arranque fue cortado: se cae al relanzado de abajo.
+    $razon = "ARRANQUE CORTADO: $tarea arranco pero no hay proceso tras 75 s"
+    $t = Get-ScheduledTask -TaskName $tarea
+    if ($t.State -eq "Running") {
+      Stop-ScheduledTask -TaskName $tarea -ErrorAction SilentlyContinue
+      Start-Sleep -Seconds 3
+      Registrar "$razon -> tarea detenida para relanzar"
+    }
+  } else {
+    Stop-ScheduledTask -TaskName $tarea -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 3
+    Registrar "$razon -> tarea $tarea colgada; detenida"
   }
-  Stop-ScheduledTask -TaskName $tarea -ErrorAction SilentlyContinue
-  Start-Sleep -Seconds 3
-  Registrar "$razon -> tarea $tarea colgada; detenida"
 }
 
 # Huermanos: Stop-ScheduledTask corta el lanzador pero deja los python vivos

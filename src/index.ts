@@ -214,6 +214,7 @@ function taskXml(o: {
   desc: string
   start: Date
   ps1: string
+  vbs: string
   workdir: string
   repiteMin?: number
   duraMin?: number
@@ -268,10 +269,8 @@ function taskXml(o: {
     "  </Settings>",
     '  <Actions Context="Author">',
     "    <Exec>",
-    "      <Command>powershell.exe</Command>",
-    `      <Arguments>${xmlEscape(
-      `-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "${o.ps1}"`,
-    )}</Arguments>`,
+    "      <Command>wscript.exe</Command>",
+    `      <Arguments>${xmlEscape(`//B "${o.vbs}" "${o.ps1}"`)}</Arguments>`,
     `      <WorkingDirectory>${xmlEscape(o.workdir)}</WorkingDirectory>`,
     "    </Exec>",
     "  </Actions>",
@@ -297,6 +296,28 @@ function telegramHelper(envFile: string): string {
     '    Invoke-RestMethod -Uri ("https://api.telegram.org/bot" + $tok + "/sendMessage") -Method Post -ContentType "application/json" -Body ([System.Text.Encoding]::UTF8.GetBytes($payload)) | Out-Null',
     "  } catch { }",
     "}",
+  ].join("\r\n")
+}
+
+/** Lanzador VBS: ejecuta un .ps1 de PowerShell SIN ventana (ni parpadeo).
+ *  WScript.Shell.Run estilo 0 oculta el proceso; espera (True) y WScript.Quit
+ *  devuelve el codigo de salida para conservar el LastTaskResult de la tarea.
+ *  Idéntico a scripts/lanzar-oculto.vbs del kit (ruta VBS de Trading). */
+function vbsLanzador(): string {
+  return [
+    "' lanzar-oculto.vbs - Lanza un script de PowerShell TOTALMENTE oculto (sin ventana).",
+    "' Generado por jarvis.programar (idem scripts/lanzar-oculto.vbs del kit).",
+    "' Run con estilo 0 = ventana oculta; espera (True) y WScript.Quit conserva",
+    "' el codigo de salida de la tarea (forensia 0xC000013A).",
+    "Option Explicit",
+    "Dim sh, script, cmd, code",
+    "If WScript.Arguments.Count < 1 Then WScript.Quit 2",
+    "script = WScript.Arguments(0)",
+    'Set sh = CreateObject("WScript.Shell")',
+    'cmd = "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File """ & script & """"',
+    "code = sh.Run(cmd, 0, True)",
+    "WScript.Quit code",
+    "",
   ].join("\r\n")
 }
 
@@ -1076,6 +1097,7 @@ export default Plugin.define({
           const ps1 = resolve(dir, `${id}.ps1`)
           const log = resolve(dir, `${id}.log`)
           const xmlPath = resolve(dir, `${id}.xml`)
+          const vbs = resolve(dir, "lanzar-oculto.vbs")
           const txt = resolve(dir, `${id}.txt`)
           const estadoFile = resolve(dir, `${id}.estado.json`)
           const nombre = etiqueta?.trim() || id
@@ -1114,6 +1136,8 @@ export default Plugin.define({
             )
           }
 
+          writeFileSync(vbs, vbsLanzador(), "utf8")
+
           writeFileSync(
             xmlPath,
             "\uFEFF" +
@@ -1121,6 +1145,7 @@ export default Plugin.define({
                 desc: `Jarvis: ${nombre}`,
                 start: when,
                 ps1,
+                vbs,
                 workdir: locationDir,
                 ...(tipo === "agente"
                   ? { repiteMin: VIG_ESPERA_MIN, duraMin: VIG_ESPERA_MIN * VIG_INTENTOS }

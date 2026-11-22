@@ -27,6 +27,8 @@ Hoy enlaza:
 | Agente `jarvis` | Orquestador primario, permisos de solo lectura |
 | Skill `jarvis` | Qué lee de cada proyecto y qué señales obligan a `⚠️` |
 
+> **Sin ventanas**: todas las tareas (voz, watchdog, salud, historial y vigilias) arrancan por la **ruta VBS** (`wscript.exe //B …lanzar-oculto.vbs`), así que ningún PowerShell se asoma ni parpadea — mismo patrón que Trading With IA.
+
 ## Estado
 
 Todo está **probado y funcionando** en local con OpenCode **v2.0.26**:

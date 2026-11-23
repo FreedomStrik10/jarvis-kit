@@ -65,7 +65,9 @@ if ($tradingPath) {
     $est = Get-Content -LiteralPath $estFile -Raw -Encoding UTF8 | ConvertFrom-Json
     $fase = $est.fase
     if ($est.equity_referencia) { $equity = $est.equity_referencia.actual }
-    if ($est.sesion_actual -and $est.sesion_actual.cierres_hoy) {
+    # Los cierres solo cuentan si el archivo es DE HOY: en finde el estado
+    # sigue siendo del ultimo dia de sesion y contarlo duplicaria el P&L.
+    if ($est.sesion_actual -and $est.sesion_actual.cierres_hoy -and $est.fecha -eq $hoy) {
       $cierres = @($est.sesion_actual.cierres_hoy)
       $ops = $cierres.Count
       $profit = [math]::Round(($cierres | Measure-Object -Property profit -Sum).Sum, 2)
@@ -78,16 +80,18 @@ if ($tradingPath) {
 }
 
 # Jarvis: incidencias de HOY (salud.log y watchdog-voz.log llevan [fecha])
+# Nota: los logs marcan [YYYY-MM-DD HH:MM:SS], por eso el corchete no
+# cierra justo tras la fecha (un "] " a secas daba siempre 0).
 $saludFallos = 0
 if (Test-Path -LiteralPath $SaludLog) {
   $saludFallos = @(Get-Content -LiteralPath $SaludLog | Where-Object {
-    $_ -match ("^\[" + $hoy + "].*FALLOS")
+    $_ -match ("^\[" + $hoy + " .*FALLOS") -and $_ -notmatch "prueba"
   }).Count
 }
 $watchInc = 0
 if (Test-Path -LiteralPath $WatchdogLog) {
   $watchInc = @(Get-Content -LiteralPath $WatchdogLog | Where-Object {
-    $_ -match ("^\[" + $hoy + "].*(CAIDO|COLGADO|RELANZADO|ULTIMO RESULTADO)")
+    $_ -match ("^\[" + $hoy + " .*\] *(CAIDO|COLGADO|RELANZADO|ULTIMO RESULTADO)")
   }).Count
 }
 

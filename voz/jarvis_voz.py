@@ -299,6 +299,8 @@ def preguntar_al_cerebro(mensaje: str) -> str:
 
 SR = 16000          # whisper y openwakeword trabajan a 16 kHz
 BLOQUE = 1280       # 80 ms: el trozo que espera openwakeword
+UMBRAL_SENAL = 5.0  # RMS minimo EN CRUDO para creerse un micro vivo
+                    # (silencio digital mide 0-0.5; un array real >= 15)
 
 import numpy as np
 import sounddevice as sd
@@ -309,50 +311,109 @@ class Oidos:
     def __init__(self):
         self.cola: "queue.Queue[np.ndarray]" = queue.Queue()
         self.activo = True
-        # Dispositivo de entrada: el default de Windows ([1]/[9]) entrega
-        # silencio digital, y el [21] murio sin entregar nunca un bloque
-        # (probado con centinela: sd.rec devolvia buffers BASURA de np.empty).
-        # El que si capta la habitacion (senal identica a [19], r=0.988) es el
-        # 'Conjunto de microfonos 3' a 16 kHz nativos. Se ajusta en
-        # config-voz.json; si no existe el indice, se usa el default.
-        # Fix 2026-11-19: la lista SE RENUMERA al conectar auriculares BT
-        # (Nothing Ear / JBL FREE II): el indice 20 dejo de ser el micro de
-        # 16 kHz y abrirlo daba PaErrorCode -9996. Ahora es el [21]. Ademas,
-        # si el indice configurado no abre, se cae al default en vez de
-        # tumbar el cerebro (ver mas abajo).
-        dev = CFG.get("dispositivo_entrada")
         # Ganancia digital: el array capta muy bajo (voz ~150 RMS de pico en
         # pruebas). Se aplica en _cb con clip, asi que amplifica tambien el
         # piso — el SNR no mejora, pero whisper/wakeword/VAD operan en niveles
         # normales. Ajusta en config-voz.json ("ganancia_micro").
         self.ganancia = float(CFG.get("ganancia_micro", 1.0))
-        kwargs = dict(samplerate=SR, channels=1, dtype="int16",
-                      blocksize=BLOQUE, callback=self._cb)
-        if isinstance(dev, int):
+        # Dispositivo de entrada — Fix 2026-11-24: la lista SE RENUMERA
+        # (20 -> 21 el 19-11 al conectar BT; 21 -> 20 el 24-11 al aparecer el
+        # endpoint 'microfonos 4'). El indice del config apunto a un endpoint
+        # MUERTO: abria perfecto pero no entregaba ni un bloque, el bucle de
+        # escucha hacia 'continue' sin logear y el watchdog mataba y
+        # relanzaba el cerebro CADA 15 min todo el dia (44 ciclos el 24-11).
+        # Ahora: cadena de candidatos (nombre -> indice -> default -> barrido
+        # con los de 16 kHz primero) y CADA candidato tiene que abrir Y
+        # entregar senal real: el silencio digital mide ~0 RMS en crudo y un
+        # micro de verdad nunca baja de ~5 (UMBRAL_SENAL). Si ninguno pasa,
+        # se sale con error claro en vez de vivir sordo.
+        base = dict(samplerate=SR, channels=1, dtype="int16",
+                    blocksize=BLOQUE, callback=self._cb)
+        ultimo_err = ""
+        for idx, porque in self._candidatos():
+            kwargs = dict(base)
+            if idx is not None:
+                kwargs["device"] = idx
             try:
-                n = sd.query_devices()
-                if 0 <= dev < len(n) and n[dev]["max_input_channels"] > 0:
-                    kwargs["device"] = dev
-                    log(f"micro: usando el dispositivo [{dev}] {n[dev]['name']}")
-                else:
-                    log(f"micro: el dispositivo [{dev}] no existe; uso el default")
+                self._stream = sd.InputStream(**kwargs)
             except Exception as e:
-                log(f"micro: no puedo fijar [{dev}] ({e}); uso el default")
-        self._stream = self._abrir(kwargs)
+                ultimo_err = f"{type(e).__name__}: {e}"
+                log(f"micro: [{idx}] {porque} no abre ({type(e).__name__}); pruebo el siguiente")
+                continue
+            rms = self._validar_senal()
+            if rms is not None and rms >= UMBRAL_SENAL:
+                self.vaciar()
+                log(f"micro: elegido [{idx}] {porque} (senal RMS={rms:.0f})")
+                return
+            if rms is None:
+                log(f"micro: [{idx}] {porque} abre pero sin bloques; pruebo el siguiente")
+            else:
+                log(f"micro: [{idx}] {porque} abre pero RMS={rms:.1f} (silencio digital); pruebo el siguiente")
+            try:
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+        log(f"ALERTA: NINGUN micro supera la validacion (ultimo error: {ultimo_err}); no puedo escuchar")
+        raise RuntimeError("micro: ningun dispositivo entrega senal")
 
     @staticmethod
-    def _abrir(kwargs: dict):
-        # Fix 2026-11-19: si el indice configurado existe pero PortAudio lo
-        # rechaza (lista renumerada por BT, -9996), reintentamos sin fijar
-        # dispositivo (default de Windows) en vez de morir al arrancar.
+    def _candidatos() -> list:
+        """Orden de prueba: nombre del config (estable aunque renumeren),
+        indice del config, default de Windows y por ultimo el barrido de
+        todos los inputs (los de 16 kHz primero, que es lo que usan
+        whisper/wakeword). Sin duplicados."""
+        cands = []
+        def add(idx, porque):
+            if all(c[0] != idx for c in cands):
+                cands.append((idx, porque))
         try:
-            return sd.InputStream(**kwargs)
+            n = sd.query_devices()
+        except Exception:
+            n = []
+        nombre = CFG.get("nombre_entrada")
+        if isinstance(nombre, str) and nombre.strip():
+            for i, d in enumerate(n):
+                if d["max_input_channels"] > 0 and nombre.lower() in d["name"].lower():
+                    add(i, f"nombre '{nombre}'")
+        dev = CFG.get("dispositivo_entrada")
+        if isinstance(dev, int):
+            add(dev, "indice del config")
+        try:
+            di = int(sd.default.device[0])
+            if di >= 0:
+                add(di, "default de Windows")
+        except Exception:
+            pass
+        resto = [i for i, d in enumerate(n) if d["max_input_channels"] > 0]
+        resto.sort(key=lambda i: 0 if int(n[i]["default_samplerate"]) == SR else 1)
+        for i in resto:
+            add(i, "barrido")
+        return cands
+
+    def _validar_senal(self) -> float | None:
+        """Arranca el stream un momento y devuelve el RMS EN CRUDO (sin
+        ganancia) del primer bloque; None si no llega ninguno en 1.5 s.
+        Deja el stream parado y la cola vacia: __enter__ lo arranca."""
+        ganancia_previa = self.ganancia
+        self.ganancia = 1.0
+        try:
+            self._stream.start()
+            try:
+                b = self.cola.get(timeout=1.5)
+            except queue.Empty:
+                return None
+            return float(np.sqrt(np.mean(b.astype(np.float32) ** 2)))
         except Exception as e:
-            if "device" not in kwargs:
-                raise
-            log(f"micro: [{kwargs['device']}] no abre ({e}); reintento con el default")
-            kwargs = {k: v for k, v in kwargs.items() if k != "device"}
-            return sd.InputStream(**kwargs)
+            log(f"micro: validacion fallo ({type(e).__name__}: {e})")
+            return None
+        finally:
+            self.ganancia = ganancia_previa
+            self.vaciar()
+            try:
+                self._stream.stop()
+            except Exception:
+                pass
 
     def _cb(self, datos, frames, tiempo, estado):
         if self.activo:
@@ -492,10 +553,24 @@ class Despertador:
         # la frase ni llega. Logueo todo lo >= 0.10 y un resumen cada 15 s.
         mejor_ventana = 0.0
         t_resumen = time.time()
+        sin_bloques = 0
         while True:
             b = oidos.escuchar_bloque(1.0)
             if b is None:
+                # Fix 2026-11-24: antes este 'continue' saltaba el heartbeat
+                # y un micro muerto dejaba al cerebro SIN LOGS: el watchdog
+                # lo mataba cada 15 min sin diagnostico posible. Ahora se
+                # loguea igual y a los 30 s se sale con error para que el
+                # relanzamiento revalide el micro.
+                sin_bloques += 1
+                if sin_bloques >= 30:
+                    log("ALERTA: 30 s sin bloques del micro; salgo con error para que el watchdog me relance y revalide el micro")
+                    raise SystemExit(1)
+                if time.time() - t_resumen >= 15:
+                    log(f"escuchando... SIN BLOQUES del micro ({sin_bloques}s)")
+                    t_resumen = time.time()
                 continue
+            sin_bloques = 0
             try:
                 scores = self.modelo.predict(b)
             except Exception as e:

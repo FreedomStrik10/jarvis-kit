@@ -45,6 +45,7 @@ Todo está **probado y funcionando** en local con OpenCode **v2.0.26**:
 - ✅ **Nuestro Hogar enlazado** — mismo camino, `opencode.json` creado desde cero, filtro `proyecto: "hogar"` probado
 - ✅ **Telegram activo** — `jarvis.alerta` enviado y entregado al chat del bot de Trading
 - ✅ **Agente `qa` habilitado** — el bot de Telegram de Trading consulta el estado unificado en solo lectura (`execute` + `jarvis*estado` en allow, `jarvis*alerta` en deny)
+- ✅ **Micro revalidado (2026-11-24)** — la lista de micrófonos se renumera al conectar BT y el índice del config apuntaba a un endpoint muerto (abre pero no entrega bloques) → cerebro sordo y watchdog relanzando cada 15 min (44 ciclos). Ahora `Oidos` prueba una **cadena de candidatos** (nombre → índice → default → barrido de 16 kHz) y cada uno tiene que abrir **Y** entregar señal real (RMS ≥ 5 en crudo); si ninguno pasa, sale con error claro. Config con `"nombre_entrada": "microfones 3"` + `"dispositivo_entrada": 20`. Heartbeat de 15 s también en el camino sin bloques, y salida a los 30 s para que el watchdog revalide.
 
 ## Estructura
 

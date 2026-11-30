@@ -46,6 +46,7 @@ Todo está **probado y funcionando** en local con OpenCode **v2.0.26**:
 - ✅ **Telegram activo** — `jarvis.alerta` enviado y entregado al chat del bot de Trading
 - ✅ **Agente `qa` habilitado** — el bot de Telegram de Trading consulta el estado unificado en solo lectura (`execute` + `jarvis*estado` en allow, `jarvis*alerta` en deny)
 - ✅ **Micro revalidado (2026-11-24)** — la lista de micrófonos se renumera al conectar BT y el índice del config apuntaba a un endpoint muerto (abre pero no entrega bloques) → cerebro sordo y watchdog relanzando cada 15 min (44 ciclos). Ahora `Oidos` prueba una **cadena de candidatos** (nombre → índice → default → barrido de 16 kHz) y cada uno tiene que abrir **Y** entregar señal real (RMS ≥ 5 en crudo); si ninguno pasa, sale con error claro. Config con `"nombre_entrada": "microfones 3"` + `"dispositivo_entrada": 20`. Heartbeat de 15 s también en el camino sin bloques, y salida a los 30 s para que el watchdog revalide.
+- ✅ **Fallback en caliente (2026-11-30)** — si el micro muere a mitad de sesión (BT que se cae solo), a los 5 s y 15 s sin bloques el cerebro re-pasa la cadena de candidatos **sin expulsarse**: si el endpoint BT desaparece, la validación lo descarta y toca el portátil, re-mide el ruido de la habitación y sigue (`micro RECUPERADO en caliente`). La salida a los 30 s queda como último recurso si la cadena entera falla 2×. Probado en vivo: reintento 0,2 s, RMS 1015 en el micro nuevo. Watchdog a **5 min** (fix 2026-11-27, antes 15) como red de seguridad.
 
 ## Estructura
 

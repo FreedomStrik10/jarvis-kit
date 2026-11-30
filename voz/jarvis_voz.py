@@ -327,6 +327,16 @@ class Oidos:
         # entregar senal real: el silencio digital mide ~0 RMS en crudo y un
         # micro de verdad nunca baja de ~5 (UMBRAL_SENAL). Si ninguno pasa,
         # se sale con error claro en vez de vivir sordo.
+        self._stream = None
+        if not self._seleccionar():
+            raise RuntimeError("micro: ningun dispositivo entrega senal")
+
+    def _seleccionar(self) -> bool:
+        """Prueba la cadena de candidatos y deja self._stream elegido y
+        PARADO (lo arranca __enter__ al entrar en el with, o reintentar en
+        caliente). True si alguno supera la validacion; False si ninguno.
+        Fix 2026-11-30: extraido de __init__ para poder re-ejecutarlo en
+        caliente cuando el micro muere a mitad de sesion (ver reintentar)."""
         base = dict(samplerate=SR, channels=1, dtype="int16",
                     blocksize=BLOQUE, callback=self._cb)
         ultimo_err = ""
@@ -344,7 +354,7 @@ class Oidos:
             if rms is not None and rms >= UMBRAL_SENAL:
                 self.vaciar()
                 log(f"micro: elegido [{idx}] {porque} (senal RMS={rms:.0f})")
-                return
+                return True
             if rms is None:
                 log(f"micro: [{idx}] {porque} abre pero sin bloques; pruebo el siguiente")
             else:
@@ -355,7 +365,32 @@ class Oidos:
                 pass
             self._stream = None
         log(f"ALERTA: NINGUN micro supera la validacion (ultimo error: {ultimo_err}); no puedo escuchar")
-        raise RuntimeError("micro: ningun dispositivo entrega senal")
+        return False
+
+    def reintentar(self) -> bool:
+        """Fallback en caliente (fix 2026-11-30): el micro dejo de entregar
+        bloques (p.ej. el BT Nothing Ear que se desconecta solo). Cierra el
+        stream muerto y vuelve a pasar la cadena de candidatos: si el
+        endpoint desaparecio o esta en silencio digital, la validacion lo
+        descarta y toca el siguiente (el micro del portatil siempre esta).
+        True con el stream nuevo ARRANCADO y la cola vacia; False si ninguno
+        pasa, y el llamante se expulsa para que el watchdog revalide."""
+        try:
+            if self._stream is not None:
+                self._stream.stop()
+                self._stream.close()
+        except Exception:
+            pass
+        self._stream = None
+        self.vaciar()
+        if not self._seleccionar():
+            return False
+        try:
+            self._stream.start()
+        except Exception:
+            return False
+        self.vaciar()
+        return True
 
     @staticmethod
     def _candidatos() -> list:
@@ -426,7 +461,11 @@ class Oidos:
         return self
 
     def __exit__(self, *a):
-        self._stream.stop(); self._stream.close()
+        try:
+            if self._stream is not None:   # None: reintentar cerro y no hallo
+                self._stream.stop(); self._stream.close()
+        except Exception:
+            pass
 
     def vaciar(self):
         while not self.cola.empty():
@@ -539,8 +578,15 @@ class Despertador:
             self.modo = "boton"
             log(f"wakeword no disponible ({e}); MODO BOTON: pulsa Intro y habla")
 
-    def escuchar(self, oidos: Oidos) -> None:
-        """Bloquea hasta que se diga la palabra (o se pulse Intro en modo boton)."""
+    def escuchar(self, oidos: Oidos, al_recuperar=None) -> None:
+        """Bloquea hasta que se diga la palabra (o se pulse Intro en modo boton).
+
+        Fix 2026-11-30: si el micro deja de entregar bloques, ANTES de la
+        expulsion a los 30 s se reintenta en caliente (ver Oidos.reintentar).
+        al_recuperar es opcional: callback para re-medir el ruido de la
+        habitacion cuando el fallback cambia de dispositivo (el micro del
+        portatil y el auricular BT no tienen el mismo piso de ruido).
+        """
         if self.modo == "boton":
             try:
                 input("    [Intro para hablar a Jarvis] ")
@@ -563,6 +609,23 @@ class Despertador:
                 # loguea igual y a los 30 s se sale con error para que el
                 # relanzamiento revalide el micro.
                 sin_bloques += 1
+                # Fix 2026-11-30: fallback en caliente. A los 5 s (y otra vez
+                # a los 15) sin bloques se reintenta la cadena de candidatos
+                # SIN morir: si el BT se desconecta, el micro del portatil
+                # sigue ahi y el cerebro se queda escuchando. La expulsion a
+                # los 30 s queda como ultimo recurso (el watchdog revalide).
+                if sin_bloques in (5, 15):
+                    log(f"{sin_bloques} s sin bloques del micro; reintento en caliente la cadena de candidatos")
+                    if oidos.reintentar():
+                        log("micro RECUPERADO en caliente; sigo escuchando sin reiniciar")
+                        sin_bloques = 0
+                        if al_recuperar is not None:
+                            try:
+                                al_recuperar()
+                            except Exception as e:
+                                log(f"aviso: no pude re-medir el ruido tras el cambio ({type(e).__name__}: {e})")
+                        continue
+                    log("reintento en caliente fallo; sigo contando para la expulsion")
                 if sin_bloques >= 30:
                     log("ALERTA: 30 s sin bloques del micro; salgo con error para que el watchdog me relance y revalide el micro")
                     raise SystemExit(1)
@@ -652,17 +715,27 @@ def bucle() -> int:
 
     despertador = Despertador()
     with Oidos() as oidos:
-        log("midiendo el ruido de la habitacion...")
-        base = ruido_de_fondo(oidos)
-        # Fix 2026-11-15: x4 era inalcanzable con este array (voz pico 696);
-        # ahora configurable en config-voz.json (umbral_voz_mult/min) y la
-        # base es mediana robusta. La ganancia_micro ya amplifica para whisper.
-        mult = float(CFG.get("umbral_voz_mult", 2.5))
-        umbral_voz = max(base * mult, float(CFG.get("umbral_voz_min", 500.0)))
-        log(f"ruido de fondo RMS={base:.0f}; umbral de voz={umbral_voz:.0f}")
+        umbral_voz = 0.0
+
+        def medir() -> None:
+            """(Re)mide el ruido de la habitacion y fija umbral_voz.
+            Fix 2026-11-30: se rellama tras un fallback en caliente de micro,
+            porque el piso de ruido del auricular BT y el del portatil no son
+            el mismo: con el umbral viejo, 'no se ha oido nada' o falsos."""
+            nonlocal umbral_voz
+            log("midiendo el ruido de la habitacion...")
+            base = ruido_de_fondo(oidos)
+            # Fix 2026-11-15: x4 era inalcanzable con este array (voz pico 696);
+            # ahora configurable en config-voz.json (umbral_voz_mult/min) y la
+            # base es mediana robusta. La ganancia_micro ya amplifica para whisper.
+            mult = float(CFG.get("umbral_voz_mult", 2.5))
+            umbral_voz = max(base * mult, float(CFG.get("umbral_voz_min", 500.0)))
+            log(f"ruido de fondo RMS={base:.0f}; umbral de voz={umbral_voz:.0f}")
+
+        medir()
         log("OK. Di 'Jarvis' cuando quieras. Ctrl+C para salir.")
         while True:
-            despertador.escuchar(oidos)
+            despertador.escuchar(oidos, al_recuperar=medir)
             log("despertado!")
             tono("despierto", TONO_DESPERTO)
             oidos.vaciar()

@@ -21,8 +21,8 @@
   20-11 quedaron dos cerebros viviendo a la vez). Todo queda anotado en
   voz/watchdog-voz.log.
 
-  Tarea: JarvisVozWatchdog (cada 15 min + al iniciar sesion). Limite natural
-  de relanzados: 4/hora.
+  Tarea: JarvisVozWatchdog (cada 5 min + al iniciar sesion; fix 2026-11-27,
+  antes 15 min). Limite natural de relanzados: 4/hora.
 
   Uso manual:
     powershell -NoProfile -ExecutionPolicy Bypass -File voz\watchdog-voz.ps1

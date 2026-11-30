@@ -59,8 +59,8 @@ sesión; `Start-ScheduledTask -TaskName JarvisVoz` para lanzarla a mano).
 El cerebro puede morir o quedarse colgado **sin avisar** (el 20-11 a las
 12:59 una tormenta de mantenimiento de Windows —Update + Office +Defender—
 lo dejó bloqueado en la lectura de audio: proceso vivo, CPU 0, sin escribir).
-Por eso corre la tarea **JarvisVozWatchdog** (cada 15 min + al iniciar
-sesión), que:
+Por eso corre la tarea **JarvisVozWatchdog** (cada **5 min** — fix
+2026-11-27, antes 15 — + al iniciar sesión), que:
 
 1. comprueba que hay un proceso `jarvis_voz` **y** que `jarvis-voz.log` se
    escribe (el cerebro anota `escuchando...` cada ~15 s);
@@ -73,8 +73,28 @@ sesión), que:
    **posterior** al relanzado.
 
 Todo queda en `voz/watchdog-voz.log` (solo anota incidencias). Si la voz
-está caída y el watchdog no la levanta en 15 min, mira ese log: dirá por
+está caída y el watchdog no la levanta en 5 min, mira ese log: dirá por
 qué. Script: `voz/watchdog-voz.ps1` (prueba manual con `-File`).
+
+### Micro que muere a mitad: fallback en caliente (fix 2026-11-30)
+
+Antes, si el micro dejaba de entregar bloques (el caso real: el auricular
+Bluetooth Nothing Ear que se desconecta solo), el cerebro aguantaba 30 s y
+**se expulsaba** para que el watchdog lo relanzara y revalidara — medio
+minuto sordo y un ciclo de muerte/relanzado en el log.
+
+Ahora, a los **5 s** y a los **15 s** sin bloques, `Oidos.reintentar()`
+vuelve a pasar la cadena de candidatos **en caliente** (nombre → índice →
+default → barrido) con la misma validación de señal real: si el endpoint
+BT desapareció o está en silencio digital, la validación lo descarta y
+toca el siguiente — el micro del portátil suele estar ahí. Si algún
+candidato pasa, el cerebro **sigue escuchando sin reiniciar** y re-mide el
+ruido de la habitación (el piso del portátil y el del BT no son el mismo:
+con el umbral viejo, «no se ha oído nada» o falsos).
+
+La expulsión a los 30 s queda como **último recurso**: si la cadena
+entera falla dos veces, sale con error y el watchdog revalide, igual que
+antes. En el log verás `micro RECUPERADO en caliente` cuando funcione.
 
 ### Forensis del asesino (fix 2026-11-21)
 

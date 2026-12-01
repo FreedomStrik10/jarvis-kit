@@ -4,6 +4,9 @@
 # cuando hay un fallo que no se haya avisado en los ultimos 60 min:
 #   1. VOZ     - proceso jarvis_voz + frescura de voz/jarvis-voz.log
 #                + incidencias recientes en voz/watchdog-voz.log
+#                (gracia de 15 min tras arrancar/despertar: el proceso y el
+#                log vuelven en segundos y el watchdog de 5 min relanza;
+#                asi no llega el aviso falso de siempre al reanudar)
 #   2. MT5     - terminal64.exe + lock sesion-forex.lock (solo lu-ve 13:10-16:30)
 #   3. VIGILIAS- las de HOY en jarvis.vigilias.json: fallidas o programadas
 #                que no corrieron, y su tarea Windows ausente/inactiva
@@ -58,12 +61,34 @@ if (-not $trading) {
   $fallos += [pscustomobject]@{ k = "registro"; t = "REGISTRO: jarvis.projects.json ilegible o sin proyecto trading" }
 }
 
+# ------------------------------------------------ gracia tras despertar --
+# Tras un arranque o un despertar (evento Kernel-Power 107) el proceso puede
+# tardar unos segundos en volver y el log queda viejo hasta el primer
+# heartbeat. Gracia de 15 min: el watchdog (5 min) relanza los casos reales,
+# aqui solo evitamos el aviso falso de siempre al reanudar.
+$graciaDespertar = $false
+try {
+  $boot = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
+  if (($ahora - $boot).TotalMinutes -lt 15) { $graciaDespertar = $true }
+} catch { }
+if (-not $graciaDespertar) {
+  try {
+    $evWake = Get-WinEvent -LogName System -FilterXPath '*[System[(EventID=107)]]' -MaxEvents 1 -ErrorAction Stop
+    if ($evWake -and ($ahora - $evWake.TimeCreated).TotalMinutes -lt 15) { $graciaDespertar = $true }
+  } catch { }
+}
+$notaGracia = ""
+
 # ------------------------------------------------------------------ 1. VOZ --
 $py = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match "jarvis_voz" })
 $logVoz = Join-Path $Raiz "voz\jarvis-voz.log"
 if ($py.Count -eq 0) {
-  $fallos += [pscustomobject]@{ k = "voz-proceso"; t = "VOZ: sin proceso jarvis_voz (el watchdog deberia relanzarlo)" }
+  if ($graciaDespertar) {
+    $notaGracia = "voz-proceso en gracia tras despertar (watchdog de 5 min cubre)"
+  } else {
+    $fallos += [pscustomobject]@{ k = "voz-proceso"; t = "VOZ: sin proceso jarvis_voz (el watchdog deberia relanzarlo)" }
+  }
 } elseif (-not (Test-Path -LiteralPath $logVoz)) {
   $fallos += [pscustomobject]@{ k = "voz-log"; t = "VOZ: proceso vivo pero falta voz/jarvis-voz.log" }
 } else {
@@ -71,7 +96,11 @@ if ($py.Count -eq 0) {
   # Los colgados reales los cazas el watchdog en 40 s; aqui solo queremos el aviso.
   $edad = $ahora - (Get-Item -LiteralPath $logVoz).LastWriteTime
   if ($edad.TotalSeconds -gt 600) {
-    $fallos += [pscustomobject]@{ k = "voz-log"; t = ("VOZ: el log lleva " + [int]$edad.TotalMinutes + " min sin escribirse") }
+    if ($graciaDespertar) {
+      $notaGracia = "voz-log en gracia tras despertar (age " + [int]$edad.TotalMinutes + " min)"
+    } else {
+      $fallos += [pscustomobject]@{ k = "voz-log"; t = ("VOZ: el log lleva " + [int]$edad.TotalMinutes + " min sin escribirse") }
+    }
   }
 }
 
@@ -186,6 +215,7 @@ try {
 # ------------------------------------------------------------------ log own --
 $estadoTxt = "OK"
 if ($fallos.Count -gt 0) { $estadoTxt = "FALLOS: " + (($fallos | ForEach-Object { $_.k }) -join ", ") }
+elseif ($notaGracia) { $estadoTxt = "OK (gracia: " + $notaGracia + ")" }
 try {
   Add-Content -LiteralPath $Log -Value ($marcador + " salud " + $estadoTxt) -Encoding UTF8
   if ((Test-Path -LiteralPath $Log) -and (Get-Item -LiteralPath $Log).Length -gt 200KB) {

@@ -81,6 +81,11 @@ CFG_DEFECTO = {
     "carpeta_cerebro": "",                 # donde vive opencode.json con el agente jarvis (vacio = raiz del repo)
     "ruta_cli_opencode": "",               # vacio = autodescubrir
     "ruta_ffplay": "",                     # vacio = autodescubrir
+    "sesion_fija": "",                     # sesion de OpenCode fija: si tiene
+                                            # valor, la voz entra en el MISMO hilo
+                                            # que el escritorio (unificacion
+                                            # voz+escrito 2026-12-02); vacio =
+                                            # sesion persistente propia de la voz
 }
 
 CFG = cargar_json(CONFIG, CFG_DEFECTO)
@@ -254,7 +259,13 @@ def preguntar_al_cerebro(mensaje: str) -> str:
     # default gemini-4-hydrogen = "saldo insuficiente" en esta cuenta.
     cmd = [CLI, "run", "--agent", "jarvis", "--model", "opencode/mimo-v2.6-flash-free",
            "--format", "json", "--auto"]
-    if EST.get("sesion"):
+    # Unificacion voz+escrito (2026-12-02): con sesion_fija en config-voz.json
+    # la voz publica en el MISMO hilo que el escritorio (lo que se habla se ve
+    # escrito y las respuestas quedan en la misma memoria); sin ella, la
+    # sesion persistente propia de la voz (estado-voz.json, retrocompatible).
+    if CFG.get("sesion_fija"):
+        cmd += ["-s", str(CFG["sesion_fija"])]
+    elif EST.get("sesion"):
         cmd += ["-s", str(EST["sesion"])]
     cmd.append(prefijo + mensaje)
     try:
@@ -711,7 +722,9 @@ def bucle() -> int:
     if not FFPLAY:
         log("ALERTA: sin ffplay no hay boca. Instala ffmpeg o ajusta config-voz.json.")
     log(f"cerebro en: {carpeta_cerebro()}")
-    log(f"repliegue: {EST.get('repliegue', False)} | sesion: {EST.get('sesion') or 'nueva'}")
+    _ses_efectiva = str(CFG.get("sesion_fija") or EST.get("sesion") or "nueva")
+    log(f"repliegue: {EST.get('repliegue', False)} | sesion: {_ses_efectiva}"
+        + (" (fija: voz+escrito unificados)" if CFG.get("sesion_fija") else ""))
 
     despertador = Despertador()
     with Oidos() as oidos:

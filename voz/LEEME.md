@@ -146,3 +146,18 @@ Di **"jarvis, apagate"** o pulsa Ctrl+C en su ventana.
 - `openwakeword` necesita red la PRIMERA vez (descarga el modelo). Luego es
   100% local.
 - Si el microfono no va, Jarvis no oye: revisa el dispositivo de entrada.
+
+### Unificacion voz + escrito (fix 2026-12-02)
+
+La voz y el escritorio comparten UN solo hilo: `config-voz.json` tiene
+`sesion_fija` apuntando a la sesion del escritorio, asi que:
+
+- lo que dices **"Jarvis..."** se ve escrito en la conversacion del escritorio;
+- las respuestas quedan en la misma memoria: si despues escribes aqui, se lo
+  que hablaste por voz, y al revets (lo hablado y lo escrito son UN hilo);
+- la voz sigue siendo de **SOLO LECTURA** (agente jarvis): consulta y decide,
+  pero no escribe, no commitea ni programa nada por voz.
+
+Si vacias `sesion_fija`, la voz vuelve a su sesion propia
+(`estado-voz.json`) sin tocar nada mas. Cualquier cambio de config exige
+reiniciar la tarea `JarvisVoz`.

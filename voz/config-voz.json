@@ -11,5 +11,6 @@
   "timeout_cerebro_s": 240,
   "carpeta_cerebro": "",
   "ruta_cli_opencode": "",
-  "ruta_ffplay": ""
+  "ruta_ffplay": "",
+  "sesion_fija": "ses_ebfd92496ffdQDfTTzT9oVZ5p4"
 }

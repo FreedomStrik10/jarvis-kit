@@ -17,7 +17,7 @@ Hoy enlaza:
 | `/jarvis` | Parte de estado unificado de todos los proyectos (solo lectura) |
 | `jarvis_estado` | La herramienta que lo alimenta — acepta `proyecto` para filtrar |
 | `/alerta <texto>` → `jarvis_alerta` | Envía un aviso a Telegram (`info` · `aviso` · `critico`) |
-| `/jarvis-salud` → `jarvis_salud` | Diagnóstico de salud (frescura de los archivos de estado) de todos los proyectos — ✅ / ⏳ / 🚨, solo lectura |
+| `/jarvis-salud` → `jarvis_salud` | Diagnóstico de salud (frescura de los archivos de estado) de todos los proyectos — ✅ / ⏳ / 🚨, solo lectura. Incluye **chequeo diario de modelos** (voz + sesión: que sigan en el catálogo de OpenCode, cache 24 h — caso `beam-free` del 02-12) |
 | `jarvis_resumen` / `/jarvis-resumen` | Resumen de una mirada: una línea por proyecto + voz, salud, watchdog y vigilias de hoy (solo lectura) |
 | `JarvisSalud` (tarea) | Cada 15 min: chequeo unificado (voz, MT5 en ventana, vigilias de hoy, disco) — Telegram **solo en fallo** |
 | `JarvisHistorial` (tarea) | Cada día 17:40: snapshot a `historial/historial.jsonl` + **informe semanal por Telegram los domingos** |

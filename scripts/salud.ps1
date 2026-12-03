@@ -10,6 +10,13 @@
 #   2. MT5     - terminal64.exe + lock sesion-forex.lock (solo lu-ve 13:10-16:30)
 #   3. VIGILIAS- las de HOY en jarvis.vigilias.json: fallidas o programadas
 #                que no corrieron, y su tarea Windows ausente/inactiva
+#   3b. MODELOS - una vez al dia (cache 24 h en scripts/modelos-estado.json)
+#                que los modelos de la sesion (parametros.json) y de la voz
+#                (jarvis_voz.py) siguen en el catalogo de OpenCode.
+#                Caso real 02-12: beam-free desaparecio y la sesion no
+#                arranco 4 intentos. Solo avisa con evidencia de modelo
+#                muerto ("Model unavailable"); fallos de red/cuota no
+#                alarman aqui.
 #   4. DISCO   - C: con >= 5 GB libres
 #   5. REGISTRO- jarvis.projects.json legible (si no, nada de arriba se puede leer)
 #
@@ -176,6 +183,119 @@ if ($reg) {
         }
       }
     }
+  }
+}
+
+# ---------------------------------------------------------- 3b. MODELOS --
+# Una vez al dia (cache 24 h en scripts/modelos-estado.json): que los
+# modelos de la sesion (parametros.json resiliencia) y de la voz
+# (jarvis_voz.py) siguen en el catalogo de OpenCode. Caso real 02-12:
+# opencode/beam-free desaparecio y la sesion no arranco 4 intentos.
+# Solo avisa con evidencia de modelo muerto (fuera del catalogo); si el
+# catalogo no responde (red/cuota) NO alarma: se reintenta en la pasada
+# siguiente (no se actualiza la cache).
+$ModCache = Join-Path $Scripts "modelos-estado.json"
+$modEstado = $null
+if (Test-Path -LiteralPath $ModCache) {
+  try { $modEstado = Get-Content -LiteralPath $ModCache -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
+}
+$modCaducado = $true
+if ($modEstado -and $modEstado.fecha) {
+  try { $modCaducado = ((Get-Date) - [datetime]::Parse([string]$modEstado.fecha)).TotalHours -ge 24 } catch { }
+}
+if ($modCaducado) {
+  # --- modelos configurados ---
+  $modelosCfg = @()
+  if ($trading) {
+    $parFile = Join-Path $trading "trading\parametros.json"
+    if (Test-Path -LiteralPath $parFile) {
+      try {
+        $pj = Get-Content -LiteralPath $parFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $res = $pj.params.resiliencia
+        if ($null -eq $res) { $res = $pj.resiliencia }
+        if ($res) {
+          if ($res.modelo) { $modelosCfg += [string]$res.modelo }
+          if ($res.modelo_candidatos) {
+            foreach ($c in ([string]$res.modelo_candidatos -split ",")) {
+              $c = $c.Trim()
+              if ($c) { $modelosCfg += $c }
+            }
+          }
+        }
+      } catch { }
+    }
+  }
+  $vozPy = Join-Path $Raiz "voz\jarvis_voz.py"
+  if (Test-Path -LiteralPath $vozPy) {
+    try {
+      $vt = [System.IO.File]::ReadAllText($vozPy)
+      foreach ($m in [regex]::Matches($vt, '"(opencode/[^"\s]+)"')) {
+        $modelosCfg += $m.Groups[1].Value
+      }
+    } catch { }
+  }
+  $modelosCfg = @($modelosCfg | Sort-Object -Unique)
+
+  # --- catalogo de OpenCode ---
+  $cliMod = $null
+  if ($trading) {
+    try {
+      $pj2 = Get-Content -LiteralPath (Join-Path $trading "trading\parametros.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+      $res2 = $pj2.params.resiliencia
+      if ($null -eq $res2) { $res2 = $pj2.resiliencia }
+      if ($res2 -and $res2.cli_opencode -and (Test-Path -LiteralPath ([string]$res2.cli_opencode))) {
+        $cliMod = [string]$res2.cli_opencode
+      }
+    } catch { }
+  }
+  if (-not $cliMod) {
+    $cand = Join-Path $env:LOCALAPPDATA "Programs\ai.opencode.desktop\resources\opencode-cli.exe"
+    if (Test-Path -LiteralPath $cand) { $cliMod = $cand }
+  }
+  if (-not $cliMod) {
+    $hit = Get-ChildItem (Join-Path $env:LOCALAPPDATA "Programs") -Recurse -Filter "opencode-cli.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($hit) { $cliMod = $hit.FullName }
+  }
+
+  if ($cliMod -and $modelosCfg.Count -gt 0) {
+    $catalogo = @()
+    try {
+      $psi = New-Object System.Diagnostics.ProcessStartInfo
+      $psi.FileName = $cliMod
+      $psi.Arguments = "models"
+      $psi.RedirectStandardOutput = $true
+      $psi.RedirectStandardError = $true
+      $psi.UseShellExecute = $false
+      $psi.CreateNoWindow = $true
+      $pr = [System.Diagnostics.Process]::Start($psi)
+      $so = $pr.StandardOutput.ReadToEnd() | Out-String
+      $null = $pr.StandardError.ReadToEnd()
+      $pr.WaitForExit()
+      if ($pr.ExitCode -eq 0) {
+        foreach ($l in ($so -split "`r?`n")) {
+          $l = $l.Trim()
+          if ($l -match "^[a-z0-9.-]+/[A-Za-z0-9._-]+$") { $catalogo += $l }
+        }
+      }
+    } catch { }
+    if ($catalogo.Count -gt 0) {
+      $muertos = @()
+      foreach ($m in $modelosCfg) {
+        if ($catalogo -notcontains $m) { $muertos += $m }
+      }
+      foreach ($m in $muertos) {
+        $fallos += [pscustomobject]@{ k = ("modelo-" + $m);
+          t = ("MODELO: " + $m + " ya NO esta en el catalogo de OpenCode (caso beam-free 02-12); cambiarlo en parametros.json / jarvis_voz.py") }
+      }
+      $salidaMod = [pscustomobject]@{
+        fecha    = $ahora.ToString("o")
+        revisados = $modelosCfg
+        catalogo = $catalogo.Count
+        muertos  = $muertos
+      }
+      try { $salidaMod | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ModCache -Encoding UTF8 } catch { }
+    }
+    # catalogo vacio -> cache SIN actualizar: se reintenta en la proxima pasada
   }
 }
 

@@ -38,4 +38,5 @@ jarvis-vigilias/
 # Salud y historial del Jarvis: estado local generado por las tareas.
 scripts/salud.log
 scripts/salud-estado.json
+scripts/modelos-estado.json
 historial/

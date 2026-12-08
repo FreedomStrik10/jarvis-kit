@@ -1,15 +1,23 @@
-# JarvisSalud - chequeo unificado de salud (tarea JarvisSalud, cada 15 min).
+﻿# JarvisSalud - chequeo unificado de salud (tarea JarvisSalud, cada 15 min).
 #
 # Comprueba de una pasada TODOS los subsistemas y SOLO avisa por Telegram
 # cuando hay un fallo que no se haya avisado en los ultimos 60 min:
 #   1. VOZ     - proceso jarvis_voz + frescura de voz/jarvis-voz.log
 #                + incidencias recientes en voz/watchdog-voz.log
+#                SOLO si la voz esta ACTIVA (tarea JarvisVoz habilitada;
+#                apagada el 08-12: sin proceso que esperar ni aviso).
 #                (gracia de 15 min tras arrancar/despertar: el proceso y el
 #                log vuelven en segundos y el watchdog de 5 min relanza;
 #                asi no llega el aviso falso de siempre al reanudar)
 #   2. MT5     - terminal64.exe + lock sesion-forex.lock (solo lu-ve 13:10-16:30)
-#   3. VIGILIAS- las de HOY en jarvis.vigilias.json: fallidas o programadas
-#                que no corrieron, y su tarea Windows ausente/inactiva
+#   2b. BATERIA- M1 (08-12): si hay sesion de HOY en marcha y el PC va por
+#                BATERIA en la ventana, aviso inmediato (causa raiz de las
+#                jornadas perdidas 03 y 04-12: el PC se duerme a media sesion)
+#   3. VIGILIAS- las de HOY en jarvis.vigilias.json (BUG FIX 08-12: antes
+#                se leia jarvis.projects.json y no encontraba NINGUNA):
+#                fallidas, programadas que no corrieron, y su tarea Windows
+#                ausente/inactiva. El estado real sale de
+#                Get-ScheduledTaskInfo (LastRunTime de HOY + resultado).
 #   3b. MODELOS - una vez al dia (cache 24 h en scripts/modelos-estado.json)
 #                que los modelos de la sesion (parametros.json) y de la voz
 #                (jarvis_voz.py) siguen en el catalogo de OpenCode.
@@ -22,8 +30,8 @@
 #
 # Cada pasada deja una linea en scripts/salud.log. Los avisos NO se repiten:
 # clave y hora del ultimo aviso en scripts/salud-estado.json (cooldown 60 min).
-# ASCII a proposito: el script lo ejecuta la tarea con el codigo de pagina
-# por defecto, sin acentos no hay sorpresas.
+# UTF-8 con BOM desde el rediseño 08-12 (los mensajes llevan emoji para
+# Telegram); el BOM evita las sorpresas de codigo de pagina en PS 5.1.
 $ErrorActionPreference = "Continue"
 
 $Scripts = Split-Path -Parent $MyInvocation.MyCommand.Definition
@@ -65,7 +73,7 @@ if (Test-Path -LiteralPath $RegFile) {
   } catch { }
 }
 if (-not $trading) {
-  $fallos += [pscustomobject]@{ k = "registro"; t = "REGISTRO: jarvis.projects.json ilegible o sin proyecto trading" }
+  $fallos += [pscustomobject]@{ k = "registro"; t = "No puedo leer el registro de proyectos (jarvis.projects.json ilegible)" }
 }
 
 # ------------------------------------------------ gracia tras despertar --
@@ -87,17 +95,28 @@ if (-not $graciaDespertar) {
 $notaGracia = ""
 
 # ------------------------------------------------------------------ 1. VOZ --
+# Solo se vigila si la voz esta ACTIVA: JarvisVoz en Disabled (apagada el
+# 08-12) significa que no hay proceso que esperar ni log que frescar.
+$vozActiva = $true
+try {
+  $tv = Get-ScheduledTask -TaskName "JarvisVoz" -ErrorAction Stop
+  if ($tv.State -eq "Disabled") { $vozActiva = $false }
+} catch { $vozActiva = $false }   # ni la tarea existe -> no hay voz que vigilar
+if (-not $vozActiva) { $notaGracia = "voz apagada (tarea JarvisVoz Disabled)" }
+
 $py = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match "jarvis_voz" })
 $logVoz = Join-Path $Raiz "voz\jarvis-voz.log"
-if ($py.Count -eq 0) {
+if (-not $vozActiva) {
+  # voz apagada: nada que comprobar
+} elseif ($py.Count -eq 0) {
   if ($graciaDespertar) {
     $notaGracia = "voz-proceso en gracia tras despertar (watchdog de 5 min cubre)"
   } else {
-    $fallos += [pscustomobject]@{ k = "voz-proceso"; t = "VOZ: sin proceso jarvis_voz (el watchdog deberia relanzarlo)" }
+    $fallos += [pscustomobject]@{ k = "voz-proceso"; t = "La voz no tiene proceso en marcha (la tarea JarvisVoz debería relanzarlo)" }
   }
 } elseif (-not (Test-Path -LiteralPath $logVoz)) {
-  $fallos += [pscustomobject]@{ k = "voz-log"; t = "VOZ: proceso vivo pero falta voz/jarvis-voz.log" }
+  $fallos += [pscustomobject]@{ k = "voz-log"; t = "La voz está viva pero falta su log (voz/jarvis-voz.log)" }
 } else {
   # 10 min de gracia: tras dormir el PC el log es viejo un rato y no es un fallo.
   # Los colgados reales los cazas el watchdog en 40 s; aqui solo queremos el aviso.
@@ -106,14 +125,14 @@ if ($py.Count -eq 0) {
     if ($graciaDespertar) {
       $notaGracia = "voz-log en gracia tras despertar (age " + [int]$edad.TotalMinutes + " min)"
     } else {
-      $fallos += [pscustomobject]@{ k = "voz-log"; t = ("VOZ: el log lleva " + [int]$edad.TotalMinutes + " min sin escribirse") }
+      $fallos += [pscustomobject]@{ k = "voz-log"; t = ("La voz lleva " + [int]$edad.TotalMinutes + " min sin escribir en su log") }
     }
   }
 }
 
 # Incidencias del watchdog en el ultimo ciclo (15 min): muertes/relanzados.
 $wdLog = Join-Path $Raiz "voz\watchdog-voz.log"
-if (Test-Path -LiteralPath $wdLog) {
+if ($vozActiva -and (Test-Path -LiteralPath $wdLog)) {
   foreach ($l in (Get-Content -LiteralPath $wdLog -Tail 40)) {
     if ($l -match '^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s+(CAIDO|COLGADO|RELANZADO|ULTIMO RESULTADO)') {
       $ts = $null
@@ -121,7 +140,7 @@ if (Test-Path -LiteralPath $wdLog) {
       if ($ts -and $ts -ge $ahora.AddMinutes(-15)) {
         $cuerpo = $l.Substring($l.IndexOf("] ") + 2)
         if ($cuerpo.Length -gt 130) { $cuerpo = $cuerpo.Substring(0, 130) }
-        $fallos += [pscustomobject]@{ k = "voz-watchdog"; t = ("VOZ (watchdog): " + $cuerpo) }
+        $fallos += [pscustomobject]@{ k = "voz-watchdog"; t = ("La voz (guardián): " + $cuerpo) }
         break   # la PRIMERA incidencia del ciclo (la muerte, no el relanzado)
       }
     }
@@ -135,23 +154,33 @@ $enVentana = ($dia -ge 1 -and $dia -le 5) -and ($minu -ge 790) -and ($minu -lt 9
 if ($enVentana) {
   $mt5 = @(Get-Process -Name terminal64 -ErrorAction SilentlyContinue)
   if ($mt5.Count -eq 0) {
-    $fallos += [pscustomobject]@{ k = "mt5"; t = "MT5: terminal64.exe no esta en marcha (ventana 13:10-16:30)" }
+    $fallos += [pscustomobject]@{ k = "mt5"; t = "MetaTrader no está arrancado (ventana 13:10–16:30)" }
   }
   if ($trading) {
     $lockPath = Join-Path $trading "trading\sesion-forex.lock"
     if (-not (Test-Path -LiteralPath $lockPath)) {
-      $fallos += [pscustomobject]@{ k = "sesion-lock"; t = "SESION: falta trading/sesion-forex.lock en plena ventana" }
+      $fallos += [pscustomobject]@{ k = "sesion-lock"; t = "La sesión Forex no tiene lock en plena ventana (¿no arrancó hoy?)" }
     } else {
       $lk = $null
       try { $lk = Get-Content -LiteralPath $lockPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
       if (-not $lk) {
-        $fallos += [pscustomobject]@{ k = "sesion-lock"; t = "SESION: sesion-forex.lock ilegible" }
+        $fallos += [pscustomobject]@{ k = "sesion-lock"; t = "El lock de la sesión Forex es ilegible" }
       } else {
         $hoy = $ahora.ToString("yyyy-MM-dd")
         if ($lk.fecha -ne $hoy) {
-          $fallos += [pscustomobject]@{ k = "sesion-lock"; t = ("SESION: lock de " + $lk.fecha + " (hoy " + $hoy + ")") }
+          $fallos += [pscustomobject]@{ k = "sesion-lock"; t = ("El lock de la sesión es de " + $lk.fecha + " (hoy " + $hoy + ")") }
         } elseif ($lk.pid -and -not (Get-Process -Id ([int]$lk.pid) -ErrorAction SilentlyContinue)) {
-          $fallos += [pscustomobject]@{ k = "sesion-lock"; t = ("SESION: el pid " + $lk.pid + " del lock ya no esta vivo") }
+          $fallos += [pscustomobject]@{ k = "sesion-lock"; t = ("El proceso de la sesión (pid " + $lk.pid + ") ya no está vivo") }
+        } else {
+          # ---- M1 (08-12): sesion de HOY viva y el PC POR BATERIA ----
+          # Causa raiz de las jornadas perdidas 03 y 04-12: con corriente el
+          # PC no duerme (powercfg), pero si va a bateria se duerme a media
+          # sesion. Aviso inmediato para que lo enchufes.
+          $bats = @(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue)
+          $enBateria = @($bats | Where-Object { [int]$_.BatteryStatus -eq 1 }).Count -gt 0
+          if ($enBateria) {
+            $fallos += [pscustomobject]@{ k = "bateria"; t = "⚠️ La sesión está en marcha pero el PC va por batería: enchúfalo antes de que se duerma" }
+          }
         }
       }
     }
@@ -159,28 +188,59 @@ if ($enVentana) {
 }
 
 # ------------------------------------------------------- 3. VIGILIAS DE HOY --
-if ($reg) {
+# BUG FIX 08-12: antes se leia $reg (jarvis.projects.json), cuya condicion
+# $_.cuando no existe -> NUNCA encontraba vigilias y este chequeo estaba
+# muerto. Ahora: jarvis.vigilias.json + estado real (log de la vigilia con
+# marca de HOY y tarea Windows). Formato del rediseño: 4 lineas max.
+$VigFile = Join-Path $Raiz "jarvis.vigilias.json"
+if (Test-Path -LiteralPath $VigFile) {
+  $vig = $null
+  try { $vig = Get-Content -LiteralPath $VigFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
   $hoy    = $ahora.ToString("yyyy-MM-dd")
-  $deHoy = @($reg | Where-Object { $_.cuando -and $_.cuando.ToString().StartsWith($hoy) })
+  $deHoy = @($vig | Where-Object { $_.cuando -and $_.cuando.ToString().StartsWith($hoy) })
   foreach ($v in $deHoy) {
+    if ($v.estado -eq "cancelada") { continue }
     $cuando = $null
     try { $cuando = [datetime]::Parse([string]$v.cuando) } catch { }
     $etiqueta = [string]$v.etiqueta
-    if ($v.estado -eq "fallida") {
-      $fallos += [pscustomobject]@{ k = ("vig-" + $v.id); t = ("VIGILIA " + $etiqueta + ": fallida") }
-    } elseif ($v.estado -eq "programada") {
+    if (-not $v.tarea) {
+      $fallos += [pscustomobject]@{ k = ("vig-" + $v.id); t = ("La vigilia " + $etiqueta + " no tiene tarea Windows asociada") }
+      continue
+    }
+    $t = Get-ScheduledTask -TaskName ([string]$v.tarea) -ErrorAction SilentlyContinue
+    if (-not $t) {
+      $fallos += [pscustomobject]@{ k = ("vig-" + $v.id); t = ("La vigilia " + $etiqueta + ": falta la tarea Windows " + $v.tarea) }
+      continue
+    }
+    if ($t.State -eq "Disabled") {
+      $fallos += [pscustomobject]@{ k = ("vig-" + $v.id); t = ("La vigilia " + $etiqueta + ": tarea Windows deshabilitada") }
+      continue
+    }
+    # Estado real: marcas de HOY en el log propio de la vigilia.
+    $logVig = ([string]$v.ps1) -replace '\.ps1$', '.log'
+    $marcas = @()
+    if ($logVig -and (Test-Path -LiteralPath $logVig)) {
+      $marcas = @(Get-Content -LiteralPath $logVig -Tail 60 -ErrorAction SilentlyContinue |
+                  Where-Object { $_ -match ("^\[" + $hoy + " ") })
+    }
+    $fallaHoy  = @($marcas | Where-Object { $_ -match 'SCRIPT FALLIDO|VIGILIA FALLIDA' }).Count -gt 0
+    $okHoy     = @($marcas | Where-Object { $_ -match 'SCRIPT OK|VIGILIA OK' }).Count -gt 0
+    $corrioHoy = @($marcas | Where-Object { $_ -match 'iniciada' }).Count -gt 0
+    if ($fallaHoy) {
+      $fallos += [pscustomobject]@{ k = ("vig-" + $v.id); t = ("La vigilia " + $etiqueta + ": terminó con errores (mira su log)") }
+    } elseif ($okHoy) {
+      # bien: no se anade nada
+    } elseif ($corrioHoy) {
       if ($cuando -and $cuando -lt $ahora.AddMinutes(-15)) {
-        $fallos += [pscustomobject]@{ k = ("vig-" + $v.id);
-          t = ("VIGILIA " + $etiqueta + ": programada a las " + $cuando.ToString("HH:mm") + " y no se ha ejecutado") }
-      } else {
-        $t = $null
-        if ($v.tarea) { $t = Get-ScheduledTask -TaskName ([string]$v.tarea) -ErrorAction SilentlyContinue }
-        if (-not $t) {
-          $fallos += [pscustomobject]@{ k = ("vig-" + $v.id); t = ("VIGILIA " + $etiqueta + ": falta la tarea Windows " + $v.tarea) }
-        } elseif ($t.State -ne "Ready" -and $t.State -ne "Running") {
-          $fallos += [pscustomobject]@{ k = ("vig-" + $v.id);
-            t = ("VIGILIA " + $etiqueta + ": tarea Windows en estado " + $t.State) }
-        }
+        $fallos += [pscustomobject]@{ k = ("vig-" + $v.id); t = ("La vigilia " + $etiqueta + ": empezó pero no terminó") }
+      }
+    } elseif ($cuando -and $cuando -lt $ahora.AddMinutes(-15)) {
+      $fallos += [pscustomobject]@{ k = ("vig-" + $v.id);
+        t = ("La vigilia " + $etiqueta + ": programada a las " + $cuando.ToString("HH:mm") + " y no se ha ejecutado") }
+    } else {
+      $info = Get-ScheduledTaskInfo -TaskName ([string]$v.tarea) -ErrorAction SilentlyContinue
+      if (-not $info -or $info.NextRunTime -eq $null) {
+        $fallos += [pscustomobject]@{ k = ("vig-" + $v.id); t = ("La vigilia " + $etiqueta + ": la tarea Windows no tiene próxima ejecución") }
       }
     }
   }
@@ -285,7 +345,7 @@ if ($modCaducado) {
       }
       foreach ($m in $muertos) {
         $fallos += [pscustomobject]@{ k = ("modelo-" + $m);
-          t = ("MODELO: " + $m + " ya NO esta en el catalogo de OpenCode (caso beam-free 02-12); cambiarlo en parametros.json / jarvis_voz.py") }
+          t = ("El modelo " + $m + " ya no está en el catálogo de OpenCode (caso beam-free); cámbialo en parametros.json") }
       }
       $salidaMod = [pscustomobject]@{
         fecha    = $ahora.ToString("o")
@@ -302,10 +362,10 @@ if ($modCaducado) {
 # ----------------------------------------------------------------- 4. DISCO --
 $disco = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'" -ErrorAction SilentlyContinue
 if (-not $disco) {
-  $fallos += [pscustomobject]@{ k = "disco"; t = "DISCO: no se puede leer C:" }
+  $fallos += [pscustomobject]@{ k = "disco"; t = "No puedo leer el estado del disco C:" }
 } elseif ($disco.FreeSpace -lt 5GB) {
   $fallos += [pscustomobject]@{ k = "disco";
-    t = ("DISCO: C: con solo " + [math]::Round($disco.FreeSpace / 1GB, 1) + " GB libres") }
+    t = ("El disco C: tiene solo " + [math]::Round($disco.FreeSpace / 1GB, 1) + " GB libres") }
 }
 
 # ------------------------------------------- cooldown: no martillar a Telegram --
@@ -345,8 +405,13 @@ try {
 } catch { }
 
 # --------------------------------------------------------------- aviso final --
+# Rediseño 08-12: max 4 lineas (asunto + problema(s) + referencia), sin
+# jerga interna (las claves 'k' siguen igual para el cooldown de 60 min).
 if ($nuevos.Count -gt 0) {
-  $txt = "Jarvis salud " + $ahora.ToString("HH:mm") + ": " + $nuevos.Count + " fallo(s):" + "`n"
-  foreach ($f in $nuevos) { $txt = $txt + "- " + $f.t + "`n" }
+  $plural = "s"
+  if ($nuevos.Count -eq 1) { $plural = "" }
+  $txt = "⚠️ Jarvis — " + $ahora.ToString("HH:mm") + " · " + $nuevos.Count + " problema" + $plural + "`n"
+  $txt = $txt + (($nuevos | ForEach-Object { $_.t }) -join " · ") + "`n"
+  $txt = $txt + "Detalle: scripts/salud.log"
   Send-Telegram $txt
 }

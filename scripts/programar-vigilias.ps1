@@ -66,6 +66,18 @@ if (Test-Path -LiteralPath $VigFile) {
   try { $lista = @(Get-Content -LiteralPath $VigFile -Raw -Encoding UTF8 | ConvertFrom-Json) } catch {
     Log "AVISO: jarvis.vigilias.json ilegible; se recrea la lista"
   }
+  # PS5.1: ConvertFrom-Json devuelve el array JSON como UN solo objeto (Object[]),
+  # asi que @(...) queda anidado (Count=1). Sin aplanar, el chequeo de abajo no
+  # ve las entradas existentes (duplicados) y ConvertTo-Json serializa el anidado
+  # como {"value":[...],"Count":N} (JSON corrupto). Bug visto 2026-12-09 09:33.
+  if ($lista.Count -eq 1 -and $lista[0] -is [System.Array]) { $lista = @($lista[0]) }
+  # Tolerancia a un JSON ya corrupto por el bug anterior: descartar el objeto
+  # envoltorio {"value":[...],"Count":N} y quedarse con sus entradas hijas.
+  $lista = @($lista | ForEach-Object {
+    if ($_ -and $_.PSObject.Properties['value'] -and $_.PSObject.Properties['Count'] -and -not $_.PSObject.Properties['id']) {
+      @($_.value)
+    } else { $_ }
+  })
 }
 $yaHay = @($lista | Where-Object { $_.cuando -and $_.cuando.ToString().StartsWith($Fecha) }).Count
 if ($yaHay -gt 0) {

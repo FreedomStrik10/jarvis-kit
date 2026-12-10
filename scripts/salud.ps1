@@ -223,8 +223,13 @@ if (Test-Path -LiteralPath $VigFile) {
       $marcas = @(Get-Content -LiteralPath $logVig -Tail 60 -ErrorAction SilentlyContinue |
                   Where-Object { $_ -match ("^\[" + $hoy + " ") })
     }
-    $fallaHoy  = @($marcas | Where-Object { $_ -match 'SCRIPT FALLIDO|VIGILIA FALLIDA' }).Count -gt 0
-    $okHoy     = @($marcas | Where-Object { $_ -match 'SCRIPT OK|VIGILIA OK' }).Count -gt 0
+    # BUG FIX 10-12: el fallaHoy anterior ganaba aunque hubiera OK posterior
+    # el MISMO dia (caso 09-12 13:16: datos obsoletos exit=4 transitorio,
+    # re-ejecutado a las 17:15 con exit=0 y el aviso seguia caducado).
+    # Ahora manda el ULTIMO marcador terminal del dia (orden del log).
+    $terminal  = @($marcas | Where-Object { $_ -match 'SCRIPT FALLIDO|VIGILIA FALLIDA|SCRIPT OK|VIGILIA OK' })
+    $fallaHoy  = $terminal.Count -gt 0 -and $terminal[-1] -match 'FALLIDO|FALLIDA'
+    $okHoy     = $terminal.Count -gt 0 -and $terminal[-1] -match 'SCRIPT OK|VIGILIA OK'
     $corrioHoy = @($marcas | Where-Object { $_ -match 'iniciada' }).Count -gt 0
     if ($fallaHoy) {
       $fallos += [pscustomobject]@{ k = ("vig-" + $v.id); t = ("La vigilia " + $etiqueta + ": terminó con errores (mira su log)") }

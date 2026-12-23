@@ -10,6 +10,10 @@
 #                log vuelven en segundos y el watchdog de 5 min relanza;
 #                asi no llega el aviso falso de siempre al reanudar)
 #   2. MT5     - terminal64.exe + lock sesion-forex.lock (solo lu-ve 13:10-16:30)
+#                SOLO con la sesion ARMADA (tarea TradingWithIA-SESION-FOREX
+#                habilitada). Proyecto FOREX cancelado 23-12-2026: con la
+#                tarea deshabilitada este chequeo no mira nada (sin falsos
+#                avisos con MT5 cerrado); al reactivar, vuelve solo.
 #   2b. BATERIA- M1 (08-12): si hay sesion de HOY en marcha y el PC va por
 #                BATERIA en la ventana, aviso inmediato (causa raiz de las
 #                jornadas perdidas 03 y 04-12: el PC se duerme a media sesion)
@@ -151,7 +155,17 @@ if ($vozActiva -and (Test-Path -LiteralPath $wdLog)) {
 $dia  = [int]$ahora.DayOfWeek          # 0 = domingo
 $minu = $ahora.Hour * 60 + $ahora.Minute
 $enVentana = ($dia -ge 1 -and $dia -le 5) -and ($minu -ge 790) -and ($minu -lt 990)
-if ($enVentana) {
+# CANCELACION FOREX 23-12-2026: el chequeo de MT5/lock/bateria solo aplica
+# con la sesion ARMADA (tarea TradingWithIA-SESION-FOREX habilitada). Con la
+# tarea deshabilitada (proyecto en pausa) este bloque no mira nada: MT5 puede
+# estar cerrado sin generar el aviso de ventana. Al reactivar la tarea,
+# el chequeo vuelve solo.
+$sesionArmada = $false
+try {
+  $tsf = Get-ScheduledTask -TaskName "TradingWithIA-SESION-FOREX" -ErrorAction Stop
+  if ($tsf.State -ne "Disabled") { $sesionArmada = $true }
+} catch { $sesionArmada = $false }
+if ($enVentana -and $sesionArmada) {
   $mt5 = @(Get-Process -Name terminal64 -ErrorAction SilentlyContinue)
   if ($mt5.Count -eq 0) {
     $fallos += [pscustomobject]@{ k = "mt5"; t = "MetaTrader no está arrancado (ventana 13:10–16:30)" }
